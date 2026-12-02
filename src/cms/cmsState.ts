@@ -6,8 +6,10 @@ import { SERVICE_CATEGORIES, SERVICES_DATA } from '../data/services';
 import { TRANSLATIONS } from '../translations';
 import {
   buildInitialRelationalMetadata,
+  diagnoseSupabaseConnection,
   fetchSnapshotFromSupabase,
   getSupabaseClient,
+  SupabaseDiagnosticResult,
   syncSnapshotToSupabase,
 } from './supabaseClient';
 import {
@@ -30,12 +32,161 @@ function deepAssign(target: any, source: any) {
     const srcVal = source[key];
     if (Array.isArray(srcVal)) {
       target[key] = deepClone(srcVal);
-    } else if (srcVal && typeof srcVal === 'object' && target[key] && typeof target[key] === 'object') {
+    } else if (
+      srcVal &&
+      typeof srcVal === 'object' &&
+      target[key] &&
+      typeof target[key] === 'object'
+    ) {
       deepAssign(target[key], srcVal);
     } else if (srcVal !== undefined) {
       target[key] = srcVal;
     }
   }
+}
+
+/**
+ * Identifies static CDN/edge hosts where Express `/api/*` routes do not exist
+ * (and instead rewrite to SPA `index.html`).
+ */
+export function isStaticHost(hostname?: string): boolean {
+  const h =
+    hostname ??
+    (typeof window !== 'undefined' ? window.location.hostname : '');
+  if (!h) return false;
+  return (
+    h.endsWith('.vercel.app') ||
+    h.endsWith('.pages.dev') ||
+    h.endsWith('.workers.dev') ||
+    h.endsWith('.netlify.app')
+  );
+}
+
+/**
+ * Resolves which snapshot is authoritative when comparing a local snapshot vs. a fresh DB snapshot.
+ * Never allows unverified local cache/baseline state to block newer or equal DB state.
+ */
+export function reconcileAuthoritativeSnapshot(
+  localSnap: CmsContentSnapshot,
+  remoteSnap: CmsContentSnapshot | null,
+  localIsVerifiedDb = false
+): CmsContentSnapshot {
+  if (!remoteSnap || !remoteSnap.companyInfo) {
+    return localSnap;
+  }
+  if (!localIsVerifiedDb) {
+    return remoteSnap;
+  }
+  const remoteTime = Date.parse(remoteSnap.updatedAt || '') || 0;
+  const localTime = Date.parse(localSnap.updatedAt || '') || 0;
+  if (remoteTime > localTime) {
+    return remoteSnap;
+  }
+  if (remoteTime === localTime && remoteSnap.version >= localSnap.version) {
+    return remoteSnap;
+  }
+  return localSnap;
+}
+
+/**
+ * Propagates an image URL replacement across `services`, `projects`, and `mediaAssets`
+ * whenever a shared image asset or service/project image is replaced.
+ */
+export function propagateImageReplacementInSnapshot(
+  snapshot: CmsContentSnapshot,
+  oldUrl: string,
+  newUrl: string,
+  assetKey?: string
+): CmsContentSnapshot {
+  const next = deepClone(snapshot);
+  const now = new Date().toISOString();
+
+  if (oldUrl && oldUrl !== newUrl) {
+    next.services = next.services.map((srv) => ({
+      ...srv,
+      image: srv.image === oldUrl ? newUrl : srv.image,
+      relatedImages: srv.relatedImages.map((u) => (u === oldUrl ? newUrl : u)),
+    }));
+
+    next.projects = next.projects.map((prj) => ({
+      ...prj,
+      coverImage: prj.coverImage === oldUrl ? newUrl : prj.coverImage,
+      gallery: prj.gallery.map((u) => (u === oldUrl ? newUrl : u)),
+    }));
+
+    if (next.companyInfo.seo?.ogImage === oldUrl) {
+      next.companyInfo.seo.ogImage = newUrl;
+    }
+  }
+
+  if (Array.isArray(next.mediaAssets)) {
+    let matched = false;
+    next.mediaAssets = next.mediaAssets.map((asset) => {
+      if (
+        (assetKey && asset.assetKey === assetKey) ||
+        (oldUrl && asset.url === oldUrl)
+      ) {
+        matched = true;
+        return { ...asset, url: newUrl, updatedAt: now };
+      }
+      return asset;
+    });
+
+    if (!matched && assetKey) {
+      next.mediaAssets.push({
+        id: `asset-${assetKey}`,
+        assetKey,
+        labelAr: assetKey,
+        sectionName: 'صور الموقع',
+        url: newUrl,
+        mimeType: newUrl.toLowerCase().includes('.png')
+          ? 'image/png'
+          : 'image/webp',
+        updatedAt: now,
+      });
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Synchronizes `mediaAssets` records with current `images`, `logoUrl`, and `faviconUrl`.
+ */
+function syncMediaAssetsWithSnapshot(snapshot: CmsContentSnapshot): CmsContentSnapshot {
+  const next = deepClone(snapshot);
+  const now = next.updatedAt || new Date().toISOString();
+  const assetMap = new Map(
+    (next.mediaAssets || []).map((m) => [m.assetKey, { ...m }])
+  );
+
+  const upsertAsset = (key: string, url: string) => {
+    const existing = assetMap.get(key);
+    if (existing) {
+      if (existing.url !== url) {
+        assetMap.set(key, { ...existing, url, updatedAt: now });
+      }
+    } else {
+      assetMap.set(key, {
+        id: `asset-${key}`,
+        assetKey: key,
+        labelAr: key,
+        sectionName: 'صور الموقع',
+        url,
+        mimeType: url.toLowerCase().includes('.png') ? 'image/png' : 'image/webp',
+        updatedAt: now,
+      });
+    }
+  };
+
+  if (next.companyInfo.logoUrl) upsertAsset('logoUrl', next.companyInfo.logoUrl);
+  if (next.companyInfo.faviconUrl) upsertAsset('faviconUrl', next.companyInfo.faviconUrl);
+  for (const [k, v] of Object.entries(next.images || {})) {
+    if (typeof v === 'string' && v) upsertAsset(k, v);
+  }
+
+  next.mediaAssets = Array.from(assetMap.values());
+  return next;
 }
 
 /**
@@ -52,7 +203,7 @@ export function captureInitialSnapshot(): CmsContentSnapshot {
 
   return {
     version: 1,
-    updatedAt: new Date().toISOString(),
+    updatedAt: '2026-01-01T00:00:00.000Z',
     updatedBy: 'lmstrwyalldykwr@gmail.com',
     companyInfo: companyCopy,
     images: imagesCopy,
@@ -102,6 +253,7 @@ export function setAdminSessionToken(token: string | null) {
 export const INITIAL_BASELINE_SNAPSHOT: CmsContentSnapshot = captureInitialSnapshot();
 
 let currentSnapshot: CmsContentSnapshot = deepClone(INITIAL_BASELINE_SNAPSHOT);
+let snapshotVerifiedFromDb = false;
 let currentAuditLogs: AuditLogRecord[] = [];
 let currentBackups: ContentBackupRecord[] = [];
 let currentAdmins: AdminRoleRecord[] = [
@@ -117,9 +269,11 @@ let currentAdmins: AdminRoleRecord[] = [
 
 let realtimeConnected = false;
 let supabaseConnected = false;
+let supabaseDiagnostics: SupabaseDiagnosticResult | null = null;
 let activeChannel: RealtimeChannel | null = null;
 let broadcastChannel: BroadcastChannel | null = null;
 let initialized = false;
+let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const listeners = new Set<() => void>();
 
@@ -133,7 +287,10 @@ function notifyListeners() {
  * so that all existing site components render the updated database values
  * with zero visual layout changes.
  */
-export function applySnapshotToLiveModules(snapshot: CmsContentSnapshot) {
+export function applySnapshotToLiveModules(
+  snapshot: CmsContentSnapshot,
+  persistCache = true
+) {
   if (!snapshot || !snapshot.companyInfo) return;
 
   // 1. Update IMAGES in-place
@@ -207,12 +364,14 @@ export function applySnapshotToLiveModules(snapshot: CmsContentSnapshot) {
   }
 
   currentSnapshot = deepClone(snapshot);
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(currentSnapshot));
+  if (persistCache) {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(currentSnapshot));
+      }
+    } catch {
+      // Ignore storage quota errors
     }
-  } catch {
-    // Ignore storage quota errors
   }
 
   notifyListeners();
@@ -222,6 +381,18 @@ export function getCurrentSnapshot(): CmsContentSnapshot {
   return currentSnapshot;
 }
 
+export function getSupabaseDiagnostics(): SupabaseDiagnosticResult | null {
+  return supabaseDiagnostics;
+}
+
+export async function runSupabaseDiagnostics(): Promise<SupabaseDiagnosticResult> {
+  const diag = await diagnoseSupabaseConnection();
+  supabaseDiagnostics = diag;
+  supabaseConnected = diag.reachable && diag.tablesReady;
+  notifyListeners();
+  return diag;
+}
+
 export function getCmsMetadata() {
   return {
     auditLogs: currentAuditLogs,
@@ -229,27 +400,56 @@ export function getCmsMetadata() {
     admins: currentAdmins,
     realtimeConnected,
     supabaseConnected,
+    supabaseDiagnostics,
+    snapshotVerifiedFromDb,
   };
 }
 
 /**
+ * Pulls latest authoritative snapshot from Supabase (no-store) and updates live site modules.
+ */
+export async function refreshSnapshotFromSupabase(): Promise<CmsContentSnapshot | null> {
+  const remoteSnap = await fetchSnapshotFromSupabase(INITIAL_BASELINE_SNAPSHOT);
+  if (!remoteSnap) return null;
+
+  const reconciled = reconcileAuthoritativeSnapshot(
+    currentSnapshot,
+    remoteSnap,
+    snapshotVerifiedFromDb
+  );
+  snapshotVerifiedFromDb = true;
+  supabaseConnected = true;
+  applySnapshotToLiveModules(reconciled, true);
+  return reconciled;
+}
+
+function scheduleSupabaseRefresh() {
+  if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+  refreshDebounceTimer = setTimeout(() => {
+    refreshSnapshotFromSupabase().catch(() => {
+      // Ignore transient network errors
+    });
+  }, 150);
+}
+
+/**
  * Initializes multi-transport real-time synchronization:
- * 1. Instant local cache warm-up
- * 2. Backend REST API (/api/cms/state) + SSE stream (/api/cms/stream)
- * 3. Supabase PostgreSQL fetch + Supabase Realtime (broadcast + postgres_changes)
- * 4. Cross-tab BroadcastChannel
+ * 1. Cross-tab BroadcastChannel + local cache warm-up (only if unverified; authoritative DB overrides)
+ * 2. Express backend (/api/cms/state + /api/cms/stream) ONLY when not running on a static host
+ * 3. Authoritative Supabase PostgreSQL fetch + Realtime (all content tables + broadcast)
+ * 4. Visibility/focus revalidation so visitors always see the latest DB edits immediately
  */
 export function initCmsRealtimeEngine() {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
 
-  // 1. Hydrate from local cache if available
+  // 1. Warm-up from local cache ONLY while DB response is in flight (marked unverified)
   try {
     const cached = window.localStorage.getItem(LOCAL_CACHE_KEY);
     if (cached) {
       const parsed = JSON.parse(cached) as CmsContentSnapshot;
       if (parsed && typeof parsed.version === 'number' && parsed.companyInfo) {
-        applySnapshotToLiveModules(parsed);
+        applySnapshotToLiveModules(parsed, false);
       }
     }
   } catch {
@@ -262,7 +462,8 @@ export function initCmsRealtimeEngine() {
       broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
       broadcastChannel.onmessage = (ev) => {
         if (ev.data?.type === 'cms_update' && ev.data?.snapshot) {
-          applySnapshotToLiveModules(ev.data.snapshot);
+          snapshotVerifiedFromDb = Boolean(ev.data?.verifiedDb);
+          applySnapshotToLiveModules(ev.data.snapshot, true);
         }
       };
     }
@@ -270,8 +471,8 @@ export function initCmsRealtimeEngine() {
       if (ev.key === LOCAL_CACHE_KEY && ev.newValue) {
         try {
           const parsed = JSON.parse(ev.newValue) as CmsContentSnapshot;
-          if (parsed && parsed.version >= currentSnapshot.version) {
-            applySnapshotToLiveModules(parsed);
+          if (parsed && parsed.companyInfo) {
+            applySnapshotToLiveModules(parsed, false);
           }
         } catch {
           // Ignore
@@ -282,67 +483,70 @@ export function initCmsRealtimeEngine() {
     // Ignore
   }
 
-  // 3. Fetch authoritative state from Backend Server (/api/cms/state)
-  fetch('/api/cms/state')
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      if (data?.snapshot) {
-        if (data.snapshot.version >= currentSnapshot.version) {
-          applySnapshotToLiveModules(data.snapshot);
-        }
+  const staticHost = isStaticHost();
+
+  // 3. Express Backend (/api/cms/state + SSE) ONLY when running on full-stack Node host
+  if (!staticHost) {
+    fetch('/api/cms/state', { cache: 'no-store' })
+      .then((res) => {
+        const ct = res.headers.get('content-type') || '';
+        return res.ok && ct.includes('application/json') ? res.json() : null;
+      })
+      .then((data) => {
+        if (!data?.snapshot) return;
+        snapshotVerifiedFromDb = true;
+        applySnapshotToLiveModules(data.snapshot, true);
         if (Array.isArray(data.auditLogs)) currentAuditLogs = data.auditLogs;
         if (Array.isArray(data.backups)) currentBackups = data.backups;
         if (Array.isArray(data.admins)) currentAdmins = data.admins;
         realtimeConnected = true;
         notifyListeners();
-      }
-    })
-    .catch(() => {
-      // Fallback to Supabase if running on static host
-    });
 
-  // 4. Connect to Backend Server-Sent Events (/api/cms/stream) for real-time visitor updates
-  try {
-    const es = new EventSource('/api/cms/stream');
-    es.onopen = () => {
-      realtimeConnected = true;
-      notifyListeners();
-    };
-    es.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        if (payload?.type === 'cms_update' && payload.snapshot) {
-          if (Array.isArray(payload.auditLogs)) currentAuditLogs = payload.auditLogs;
-          if (Array.isArray(payload.backups)) currentBackups = payload.backups;
-          if (Array.isArray(payload.admins)) currentAdmins = payload.admins;
-          applySnapshotToLiveModules(payload.snapshot);
+        // Only open EventSource if Express /api/cms/state genuinely responded with JSON
+        try {
+          const es = new EventSource('/api/cms/stream');
+          es.onopen = () => {
+            realtimeConnected = true;
+            notifyListeners();
+          };
+          es.onmessage = (event) => {
+            try {
+              const payload = JSON.parse(event.data);
+              if (payload?.type === 'cms_update' && payload.snapshot) {
+                if (Array.isArray(payload.auditLogs)) currentAuditLogs = payload.auditLogs;
+                if (Array.isArray(payload.backups)) currentBackups = payload.backups;
+                if (Array.isArray(payload.admins)) currentAdmins = payload.admins;
+                snapshotVerifiedFromDb = true;
+                applySnapshotToLiveModules(payload.snapshot, true);
+              }
+            } catch {
+              // Ignore malformed SSE message
+            }
+          };
+          es.onerror = () => {
+            // Browser EventSource reconnects when server is online
+          };
+        } catch {
+          // Ignore if EventSource unavailable
         }
-      } catch {
-        // Ignore malformed SSE message
-      }
-    };
-    es.onerror = () => {
-      // Browser EventSource automatically reconnects
-    };
-  } catch {
-    // Ignore if EventSource unavailable
+      })
+      .catch(() => {
+        // Static/offline fallback handled by Supabase below
+      });
   }
 
-  // 5. Connect to Supabase Realtime (Broadcast + Postgres Changes) & Check Supabase Tables
-  // (Skipped on isolated container localhost where external DNS is blocked; active on all deployed/external domains)
-  try {
-    const isIsolatedLocalhost =
-      window.location.hostname === 'localhost' ||
-      window.location.hostname === '127.0.0.1';
-    if (!isIsolatedLocalhost) {
-      const supabase = getSupabaseClient();
-      fetchSnapshotFromSupabase().then((remoteSnap) => {
-        if (remoteSnap && remoteSnap.version > currentSnapshot.version) {
-          supabaseConnected = true;
-          applySnapshotToLiveModules(remoteSnap);
-        }
-      });
+  // 4. Authoritative Supabase Hydration, Diagnostics & Full Multi-Table Realtime
+  const bootSupabase = async () => {
+    const diag = await runSupabaseDiagnostics();
+    if (!diag.reachable) {
+      // Clear stale unverified localStorage overrides if Supabase DNS itself failed
+      return;
+    }
 
+    await refreshSnapshotFromSupabase();
+
+    if (!activeChannel) {
+      const supabase = getSupabaseClient();
       const channel = supabase
         .channel('lamsat_roya_cms_realtime', {
           config: {
@@ -352,7 +556,11 @@ export function initCmsRealtimeEngine() {
         .on('broadcast', { event: 'cms_state_updated' }, (payload) => {
           const snap = payload?.payload?.snapshot as CmsContentSnapshot | undefined;
           if (snap && snap.companyInfo) {
-            applySnapshotToLiveModules(snap);
+            snapshotVerifiedFromDb = true;
+            supabaseConnected = true;
+            applySnapshotToLiveModules(snap, true);
+          } else {
+            scheduleSupabaseRefresh();
           }
         })
         .on(
@@ -361,9 +569,53 @@ export function initCmsRealtimeEngine() {
           (payload: any) => {
             const raw = payload?.new?.raw_json as CmsContentSnapshot | undefined;
             if (raw && raw.companyInfo) {
-              applySnapshotToLiveModules(raw);
+              snapshotVerifiedFromDb = true;
+              supabaseConnected = true;
+              applySnapshotToLiveModules(raw, true);
+            } else {
+              scheduleSupabaseRefresh();
             }
           }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'texts' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'media_assets' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'services' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'projects' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'contact_info' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'pages' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'sections' },
+          () => scheduleSupabaseRefresh()
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'links_buttons' },
+          () => scheduleSupabaseRefresh()
         )
         .subscribe((status) => {
           if (status === 'SUBSCRIBED') {
@@ -375,17 +627,29 @@ export function initCmsRealtimeEngine() {
 
       activeChannel = channel;
     }
-  } catch {
-    // Non-fatal if offline
-  }
+
+    // Revalidate whenever a visitor switches back to the tab or focuses window
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        refreshSnapshotFromSupabase().catch(() => {
+          // Ignore transient error
+        });
+      }
+    };
+    window.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('focus', onFocusOrVisible);
+  };
+
+  bootSupabase().catch(() => {
+    // Non-fatal; diagnostics record exact reason
+  });
 }
 
 /**
- * Publishes an updated CmsContentSnapshot from the Admin Dashboard:
- * 1. Optimistically applies to live modules immediately
- * 2. Broadcasts via BroadcastChannel to same-browser tabs
- * 3. Saves to Backend Database (/api/admin/cms/publish) which broadcasts via SSE to all visitors
- * 4. Syncs to Supabase PostgreSQL tables & broadcasts via Supabase Realtime channel
+ * Publishes an updated CmsContentSnapshot from the Admin Dashboard.
+ * CRITICAL: On static production hosts (Vercel), changes are ONLY committed
+ * after verified persistence in Supabase (Read-After-Write check).
+ * Never caches failed writes into localStorage or claims fake success.
  */
 export async function publishCmsSnapshot(
   nextSnapshot: CmsContentSnapshot,
@@ -402,104 +666,141 @@ export async function publishCmsSnapshot(
   message: string;
   error?: string;
 }> {
-  const stamped: CmsContentSnapshot = {
+  let prepared = syncMediaAssetsWithSnapshot({
     ...deepClone(nextSnapshot),
     version: (currentSnapshot.version || 1) + 1,
     updatedAt: new Date().toISOString(),
+  });
+
+  // Also propagate any changed shared image keys across services & projects automatically
+  if (currentSnapshot.images && prepared.images) {
+    for (const [key, newVal] of Object.entries(prepared.images)) {
+      const oldVal = currentSnapshot.images[key];
+      if (oldVal && newVal && oldVal !== newVal) {
+        prepared = propagateImageReplacementInSnapshot(prepared, oldVal, newVal, key);
+      }
+    }
+  }
+
+  const now = prepared.updatedAt;
+  const newLog: AuditLogRecord = {
+    id: `log-${Date.now()}`,
+    adminEmail: prepared.updatedBy || 'lmstrwyalldykwr@gmail.com',
+    actionType,
+    targetSection,
+    summaryAr,
+    createdAt: now,
   };
+  const nextAuditLogs = [newLog, ...currentAuditLogs].slice(0, 100);
+  const nextBackups = createBackup
+    ? [
+        {
+          id: `backup-v${prepared.version}-${Date.now()}`,
+          versionNumber: prepared.version,
+          labelAr: `${targetSection}: ${summaryAr}`,
+          createdBy: prepared.updatedBy || 'lmstrwyalldykwr@gmail.com',
+          createdAt: now,
+          snapshot: deepClone(prepared),
+        },
+        ...currentBackups,
+      ].slice(0, 25)
+    : currentBackups;
 
-  // 1. Apply locally immediately
-  applySnapshotToLiveModules(stamped);
+  const staticHost = isStaticHost();
+  let serverSaved = false;
 
-  // 2. Broadcast to same-browser tabs immediately
+  // 1. If running on full-stack Express host, persist via backend API first
+  if (!staticHost) {
+    try {
+      const res = await fetch('/api/admin/cms/publish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({
+          snapshot: prepared,
+          summaryAr,
+          targetSection,
+          actionType,
+          createBackup,
+        }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = await res.json();
+        serverSaved = true;
+        if (Array.isArray(data.auditLogs)) currentAuditLogs = data.auditLogs;
+        if (Array.isArray(data.backups)) currentBackups = data.backups;
+        if (Array.isArray(data.admins)) currentAdmins = data.admins;
+      }
+    } catch {
+      // Static/non-Express fallback goes straight to Supabase verification below
+    }
+  }
+
+  // 2. Persist to Supabase PostgreSQL tables & verify Read-After-Write
+  const supaRes = await syncSnapshotToSupabase(
+    prepared,
+    activeChannel,
+    nextAuditLogs,
+    nextBackups
+  );
+
+  if (supaRes.syncedTables && supaRes.verifiedWrite) {
+    supabaseConnected = true;
+    realtimeConnected = true;
+  }
+
+  // CRITICAL SAFEGUARD:
+  // If we are on a static production host (or Express backend didn't save),
+  // Supabase MUST verify persistence before we commit locally or report success!
+  if (!serverSaved && (!supaRes.syncedTables || !supaRes.verifiedWrite)) {
+    supabaseConnected = false;
+    runSupabaseDiagnostics().catch(() => {
+      // Refresh diagnostic details in background
+    });
+    return {
+      ok: false,
+      version: currentSnapshot.version,
+      snapshot: currentSnapshot,
+      supabaseSynced: false,
+      message:
+        supaRes.error ||
+        'لم يتم حفظ التعديلات في قاعدة بيانات Supabase! لن تظهر التغييرات للزوار حتى يتم إصلاح الاتصال بقاعدة البيانات.',
+      error:
+        supaRes.error ||
+        'فشل الحفظ والتحقق من كتابة البيانات في قاعدة بيانات Supabase.',
+    };
+  }
+
+  // 3. Persistence verified! Commit state, audit logs, backups, and live modules + broadcast
+  if (!serverSaved) {
+    currentAuditLogs = nextAuditLogs;
+    currentBackups = nextBackups;
+  }
+  snapshotVerifiedFromDb = true;
+  applySnapshotToLiveModules(prepared, true);
+
   try {
     broadcastChannel?.postMessage({
       type: 'cms_update',
-      snapshot: stamped,
+      snapshot: prepared,
+      verifiedDb: true,
     });
   } catch {
     // Ignore
   }
 
-  // 3. Persist to Backend Server (/api/admin/cms/publish) if running
-  let serverSaved = false;
-  try {
-    const res = await fetch('/api/admin/cms/publish', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-      body: JSON.stringify({
-        snapshot: stamped,
-        summaryAr,
-        targetSection,
-        actionType,
-        createBackup,
-      }),
-    });
-    const ct = res.headers.get('content-type') || '';
-    if (res.ok && ct.includes('application/json')) {
-      const data = await res.json();
-      serverSaved = true;
-      if (Array.isArray(data.auditLogs)) currentAuditLogs = data.auditLogs;
-      if (Array.isArray(data.backups)) currentBackups = data.backups;
-      if (Array.isArray(data.admins)) currentAdmins = data.admins;
-      notifyListeners();
-    }
-  } catch {
-    // Continue to Supabase & local persistence
-  }
-
-  if (!serverSaved) {
-    const now = stamped.updatedAt;
-    const newLog: AuditLogRecord = {
-      id: `log-${Date.now()}`,
-      adminEmail: stamped.updatedBy || 'lmstrwyalldykwr@gmail.com',
-      actionType,
-      targetSection,
-      summaryAr,
-      createdAt: now,
-    };
-    currentAuditLogs = [newLog, ...currentAuditLogs].slice(0, 100);
-    if (createBackup) {
-      const newBackup: ContentBackupRecord = {
-        id: `backup-v${stamped.version}-${Date.now()}`,
-        versionNumber: stamped.version,
-        labelAr: `${targetSection}: ${summaryAr}`,
-        createdBy: stamped.updatedBy || 'lmstrwyalldykwr@gmail.com',
-        createdAt: now,
-        snapshot: deepClone(stamped),
-      };
-      currentBackups = [newBackup, ...currentBackups].slice(0, 25);
-    }
-    notifyListeners();
-  }
-
-  // 4. Sync to Supabase PostgreSQL tables & Realtime channel (when on external/deployed domain like lamset.vercel.app)
-  let supaSynced = false;
-  let supaError: string | undefined;
-  const isIsolatedLocalhost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname === 'localhost' ||
-      window.location.hostname === '127.0.0.1');
-  if (!isIsolatedLocalhost) {
-    const supaRes = await syncSnapshotToSupabase(stamped, activeChannel);
-    supaSynced = supaRes.syncedTables;
-    supaError = supaRes.error;
-    if (supaRes.syncedTables || supaRes.broadcastSent) {
-      supabaseConnected = true;
-      notifyListeners();
-    }
-  }
-
   return {
     ok: true,
-    version: stamped.version,
-    snapshot: stamped,
-    supabaseSynced: supaSynced,
-    message: 'تم حفظ ونشر التعديلات بنجاح وتحديث الموقع لحظيًا (Real-Time).',
-    error: supaError,
+    version: prepared.version,
+    snapshot: prepared,
+    supabaseSynced: supaRes.syncedTables && supaRes.verifiedWrite,
+    message: supaRes.syncedTables
+      ? 'تم الحفظ في قاعدة بيانات Supabase وتحديث الموقع المباشر لجميع الزوار لحظياً (Real-Time).'
+      : 'تم الحفظ والنشر بنجاح على الخادم وتحديث الموقع لحظياً.',
+    error: supaRes.syncedTables ? undefined : supaRes.error,
   };
 }
 

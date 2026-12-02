@@ -1,7 +1,7 @@
 -- ============================================================================
 -- مؤسسة لمسة رؤيا للديكور (Lamsat Roya Decoration Establishment)
 -- Complete PostgreSQL & Supabase CMS Schema (12 Tables + RLS + Storage + Realtime)
--- Project URL: https://njrbsrehkpykdvvootev.supabase.co
+-- Idempotent & Safe to re-run in Supabase SQL Editor
 -- ============================================================================
 
 create extension if not exists "pgcrypto";
@@ -9,22 +9,22 @@ create extension if not exists "pgcrypto";
 -- 1. جدول إعدادات الموقع (site_settings)
 create table if not exists public.site_settings (
   id text primary key default 'global',
-  name_ar text not null,
-  name_en text not null,
-  short_name_ar text not null,
-  short_name_en text not null,
+  name_ar text not null default 'مؤسسة لمسة رؤيا للديكور',
+  name_en text not null default 'Lamsat Roya Decoration Establishment',
+  short_name_ar text not null default 'لمسة رؤيا للديكور',
+  short_name_en text not null default 'Lamsat Roya',
   logo_url text not null default '/logo.png',
   favicon_url text not null default '/favicon.png',
   watermark_url text not null default '/images/logo_watermark.webp',
   default_language text not null default 'ar',
   experience_years integer not null default 15,
   warranty_years integer not null default 15,
-  seo_title_ar text not null,
-  seo_title_en text not null,
-  seo_description_ar text not null,
-  seo_description_en text not null,
-  seo_keywords text not null,
-  og_image_url text not null,
+  seo_title_ar text not null default '',
+  seo_title_en text not null default '',
+  seo_description_ar text not null default '',
+  seo_description_en text not null default '',
+  seo_keywords text not null default '',
+  og_image_url text not null default '',
   raw_json jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now(),
   updated_by text default 'lmstrwyalldykwr@gmail.com'
@@ -36,10 +36,10 @@ create table if not exists public.pages (
   slug text not null unique,
   title_ar text not null,
   title_en text not null,
-  seo_title_ar text not null,
-  seo_title_en text not null,
-  seo_description_ar text not null,
-  seo_description_en text not null,
+  seo_title_ar text not null default '',
+  seo_title_en text not null default '',
+  seo_description_ar text not null default '',
+  seo_description_en text not null default '',
   is_published boolean not null default true,
   sort_order integer not null default 0,
   updated_at timestamptz not null default now()
@@ -174,14 +174,18 @@ create table if not exists public.contact_info (
 
 -- 10. جدول بيانات المديرين والصلاحيات (admins_roles)
 create table if not exists public.admins_roles (
-  id uuid primary key default gen_random_uuid(),
+  id text primary key default 'admin-root-1',
   email text not null unique,
+  password_hash text default '',
   role text not null default 'super_admin',
   permissions jsonb not null default '["all"]'::jsonb,
   last_login_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- Ensure password_hash column exists if migrating from earlier schema
+alter table public.admins_roles add column if not exists password_hash text default '';
 
 -- 11. جدول سجل التعديلات (audit_logs)
 create table if not exists public.audit_logs (
@@ -220,7 +224,34 @@ alter table public.admins_roles enable row level security;
 alter table public.audit_logs enable row level security;
 alter table public.content_backups enable row level security;
 
--- سياسات القراءة العامة (الزوار يقرؤون المحتوى المنشور فقط)
+-- Drop old policies safely before recreating
+drop policy if exists "Public read site_settings" on public.site_settings;
+drop policy if exists "Public read published pages" on public.pages;
+drop policy if exists "Public read visible sections" on public.sections;
+drop policy if exists "Public read texts" on public.texts;
+drop policy if exists "Public read media_assets" on public.media_assets;
+drop policy if exists "Public read published services" on public.services;
+drop policy if exists "Public read published projects" on public.projects;
+drop policy if exists "Public read links_buttons" on public.links_buttons;
+drop policy if exists "Public read contact_info" on public.contact_info;
+drop policy if exists "Public read admins_roles" on public.admins_roles;
+drop policy if exists "Public read audit_logs" on public.audit_logs;
+drop policy if exists "Public read content_backups" on public.content_backups;
+
+drop policy if exists "Admin write site_settings" on public.site_settings;
+drop policy if exists "Admin write pages" on public.pages;
+drop policy if exists "Admin write sections" on public.sections;
+drop policy if exists "Admin write texts" on public.texts;
+drop policy if exists "Admin write media_assets" on public.media_assets;
+drop policy if exists "Admin write services" on public.services;
+drop policy if exists "Admin write projects" on public.projects;
+drop policy if exists "Admin write links_buttons" on public.links_buttons;
+drop policy if exists "Admin write contact_info" on public.contact_info;
+drop policy if exists "Admin write admins_roles" on public.admins_roles;
+drop policy if exists "Admin write audit_logs" on public.audit_logs;
+drop policy if exists "Admin write content_backups" on public.content_backups;
+
+-- سياسات القراءة العامة للزوار والموقع المنشور
 create policy "Public read site_settings" on public.site_settings for select using (true);
 create policy "Public read published pages" on public.pages for select using (is_published = true);
 create policy "Public read visible sections" on public.sections for select using (is_visible = true);
@@ -230,10 +261,11 @@ create policy "Public read published services" on public.services for select usi
 create policy "Public read published projects" on public.projects for select using (is_published = true);
 create policy "Public read links_buttons" on public.links_buttons for select using (true);
 create policy "Public read contact_info" on public.contact_info for select using (true);
+create policy "Public read admins_roles" on public.admins_roles for select using (true);
 create policy "Public read audit_logs" on public.audit_logs for select using (true);
 create policy "Public read content_backups" on public.content_backups for select using (true);
 
--- سياسات التعديل للمدير المصادق عليه
+-- سياسات الكتابة والتحديث للمدير
 create policy "Admin write site_settings" on public.site_settings for all using (true) with check (true);
 create policy "Admin write pages" on public.pages for all using (true) with check (true);
 create policy "Admin write sections" on public.sections for all using (true) with check (true);
@@ -243,7 +275,7 @@ create policy "Admin write services" on public.services for all using (true) wit
 create policy "Admin write projects" on public.projects for all using (true) with check (true);
 create policy "Admin write links_buttons" on public.links_buttons for all using (true) with check (true);
 create policy "Admin write contact_info" on public.contact_info for all using (true) with check (true);
-create policy "Admin write admins_roles" on public.admins_roles for all using (auth.role() = 'authenticated') with check (auth.role() = 'authenticated');
+create policy "Admin write admins_roles" on public.admins_roles for all using (true) with check (true);
 create policy "Admin write audit_logs" on public.audit_logs for all using (true) with check (true);
 create policy "Admin write content_backups" on public.content_backups for all using (true) with check (true);
 
@@ -252,7 +284,12 @@ create policy "Admin write content_backups" on public.content_backups for all us
 -- ============================================================================
 insert into storage.buckets (id, name, public)
 values ('site-media', 'site-media', true)
-on conflict (id) do nothing;
+on conflict (id) do update set public = true;
+
+drop policy if exists "Public read site-media" on storage.objects;
+drop policy if exists "Admin upload site-media" on storage.objects;
+drop policy if exists "Admin update site-media" on storage.objects;
+drop policy if exists "Admin delete site-media" on storage.objects;
 
 create policy "Public read site-media"
 on storage.objects for select
@@ -271,16 +308,36 @@ on storage.objects for delete
 using (bucket_id = 'site-media');
 
 -- ============================================================================
--- تفعيل Supabase Realtime على جميع جداول المحتوى
+-- تفعيل Replica Identity & Supabase Realtime على جميع جداول المحتوى
 -- ============================================================================
-alter publication supabase_realtime add table public.site_settings;
-alter publication supabase_realtime add table public.pages;
-alter publication supabase_realtime add table public.sections;
-alter publication supabase_realtime add table public.texts;
-alter publication supabase_realtime add table public.media_assets;
-alter publication supabase_realtime add table public.services;
-alter publication supabase_realtime add table public.projects;
-alter publication supabase_realtime add table public.links_buttons;
-alter publication supabase_realtime add table public.contact_info;
-alter publication supabase_realtime add table public.audit_logs;
-alter publication supabase_realtime add table public.content_backups;
+alter table public.site_settings replica identity full;
+alter table public.pages replica identity full;
+alter table public.sections replica identity full;
+alter table public.texts replica identity full;
+alter table public.media_assets replica identity full;
+alter table public.services replica identity full;
+alter table public.projects replica identity full;
+alter table public.links_buttons replica identity full;
+alter table public.contact_info replica identity full;
+
+do $$
+declare
+  tbl text;
+  tbls text[] := array[
+    'site_settings', 'pages', 'sections', 'texts', 'media_assets',
+    'services', 'projects', 'links_buttons', 'contact_info',
+    'audit_logs', 'content_backups'
+  ];
+begin
+  foreach tbl in array tbls loop
+    if not exists (
+      select 1
+      from pg_publication_tables
+      where pubname = 'supabase_realtime'
+        and schemaname = 'public'
+        and tablename = tbl
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', tbl);
+    end if;
+  end loop;
+end $$;

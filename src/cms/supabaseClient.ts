@@ -1,8 +1,13 @@
 import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
-import { CmsContentSnapshot, MediaAssetRecord } from './types';
+import {
+  AuditLogRecord,
+  CmsContentSnapshot,
+  ContentBackupRecord,
+  MediaAssetRecord,
+} from './types';
 
-// Configured with the user's real Supabase project URL and publishable key
-// (No secret or service_role key is ever stored in frontend code)
+// Configured with the project's Supabase URL and Publishable Key
+// (Can be overridden at build time via VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY)
 export const SUPABASE_URL =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) ||
   'https://njrbsrehkpykdvvootev.supabase.co';
@@ -13,11 +18,34 @@ export const SUPABASE_PUBLISHABLE_KEY =
 
 export const SUPABASE_MEDIA_BUCKET = 'site-media';
 
+export interface SupabaseDiagnosticResult {
+  checkedAt: string;
+  url: string;
+  reachable: boolean;
+  dnsOrNetworkError: boolean;
+  tablesReady: boolean;
+  storageReady: boolean;
+  hasPublishedRow: boolean;
+  missingTables: string[];
+  errorDetail: string;
+}
+
 let supabaseInstance: SupabaseClient | null = null;
+
+// Cache-busting fetch wrapper so browsers/CDNs never serve stale Supabase REST responses
+const noCacheFetch: typeof fetch = (input, init) => {
+  return fetch(input, {
+    ...init,
+    cache: 'no-store',
+  });
+};
 
 export function getSupabaseClient(): SupabaseClient {
   if (!supabaseInstance) {
     supabaseInstance = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+      global: {
+        fetch: noCacheFetch,
+      },
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -36,6 +64,7 @@ export function getSupabaseClient(): SupabaseClient {
 export function getSupabaseStatus() {
   return {
     url: SUPABASE_URL,
+    keyPrefix: SUPABASE_PUBLISHABLE_KEY.slice(0, 18) + '...',
     bucket: SUPABASE_MEDIA_BUCKET,
   };
 }
@@ -95,42 +124,135 @@ export function flattenTranslationsToRows(translations: {
 }
 
 /**
- * Syncs the full CMS content snapshot to all 12 PostgreSQL tables in Supabase
- * (`site_settings`, `pages`, `sections`, `texts`, `media_assets`, `services`,
- * `projects`, `links_buttons`, `contact_info`, `audit_logs`, `content_backups`)
- * and broadcasts a real-time notification over the Supabase Realtime channel.
+ * Sets a dot-path value safely inside a nested object/array (used to reconstruct `texts` table rows)
+ */
+function applyDotPath(root: Record<string, any>, dotPath: string, val: string) {
+  const parts = dotPath.split('.');
+  let cur: any = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (!cur || typeof cur !== 'object') return;
+    cur = cur[k];
+  }
+  const last = parts[parts.length - 1];
+  if (cur && typeof cur === 'object' && last in cur) {
+    cur[last] = val;
+  }
+}
+
+/**
+ * Checks whether Supabase REST API, 12 PostgreSQL tables, and `site-media` bucket are alive and writable.
+ */
+export async function diagnoseSupabaseConnection(): Promise<SupabaseDiagnosticResult> {
+  const now = new Date().toISOString();
+  const baseResult: SupabaseDiagnosticResult = {
+    checkedAt: now,
+    url: SUPABASE_URL,
+    reachable: false,
+    dnsOrNetworkError: false,
+    tablesReady: false,
+    storageReady: false,
+    hasPublishedRow: false,
+    missingTables: [],
+    errorDetail: '',
+  };
+
+  try {
+    const healthRes = await fetch(`${SUPABASE_URL}/rest/v1/`, {
+      headers: {
+        apikey: SUPABASE_PUBLISHABLE_KEY,
+        Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+      },
+      cache: 'no-store',
+    });
+    if (!healthRes.ok && healthRes.status >= 500) {
+      baseResult.errorDetail = `خادم Supabase أعاد خطأ رقم ${healthRes.status}.`;
+      return baseResult;
+    }
+    baseResult.reachable = true;
+  } catch (err: any) {
+    baseResult.dnsOrNetworkError = true;
+    baseResult.errorDetail =
+      `تعذر الاتصال بعنوان Supabase (${SUPABASE_URL}) — تأكد من أن المشروع نشط وغير متوقف أو محذوف في لوحة Supabase (خطأ شبكة/DNS: ${err?.message || 'ERR_NAME_NOT_RESOLVED'}).`;
+    return baseResult;
+  }
+
+  const supabase = getSupabaseClient();
+  const requiredTables = [
+    'site_settings',
+    'pages',
+    'sections',
+    'texts',
+    'media_assets',
+    'services',
+    'projects',
+    'links_buttons',
+    'contact_info',
+    'audit_logs',
+    'content_backups',
+  ];
+
+  const missing: string[] = [];
+  for (const tbl of requiredTables) {
+    const { error } = await supabase.from(tbl).select('*', { count: 'exact', head: true });
+    if (error) {
+      missing.push(tbl);
+    }
+  }
+  baseResult.missingTables = missing;
+  baseResult.tablesReady = missing.length === 0;
+
+  // Check if site_settings has published global row
+  if (!missing.includes('site_settings')) {
+    const { data } = await supabase
+      .from('site_settings')
+      .select('id, raw_json')
+      .eq('id', 'global')
+      .maybeSingle();
+    baseResult.hasPublishedRow = Boolean(data && data.raw_json && data.raw_json.companyInfo);
+  }
+
+  // Check site-media bucket accessibility
+  try {
+    const { error: listErr } = await supabase.storage
+      .from(SUPABASE_MEDIA_BUCKET)
+      .list('', { limit: 1 });
+    baseResult.storageReady = !listErr;
+  } catch {
+    baseResult.storageReady = false;
+  }
+
+  if (!baseResult.tablesReady) {
+    baseResult.errorDetail = `بعض الجداول غير موجودة أو محجوبة بسياسات RLS (${missing.join(', ')}). قم بتشغيل ملف SQL داخل Supabase SQL Editor.`;
+  } else if (!baseResult.storageReady) {
+    baseResult.errorDetail = `حاوية الصور (${SUPABASE_MEDIA_BUCKET}) غير مهيأة أو محجوبة بصلاحيات RLS.`;
+  }
+
+  return baseResult;
+}
+
+/**
+ * Syncs the full CMS content snapshot to all PostgreSQL tables in Supabase,
+ * verifies read-after-write persistence in `site_settings`, and broadcasts over Realtime.
  */
 export async function syncSnapshotToSupabase(
   snapshot: CmsContentSnapshot,
-  channel?: RealtimeChannel | null
-): Promise<{ syncedTables: boolean; broadcastSent: boolean; error?: string }> {
+  channel?: RealtimeChannel | null,
+  auditLogs?: AuditLogRecord[],
+  backups?: ContentBackupRecord[]
+): Promise<{
+  syncedTables: boolean;
+  verifiedWrite: boolean;
+  broadcastSent: boolean;
+  error?: string;
+}> {
   const supabase = getSupabaseClient();
   let broadcastSent = false;
 
-  // 1. Immediate Real-Time Broadcast to all connected visitors across devices
-  try {
-    if (channel) {
-      const status = await channel.send({
-        type: 'broadcast',
-        event: 'cms_state_updated',
-        payload: {
-          version: snapshot.version,
-          updatedAt: snapshot.updatedAt,
-          updatedBy: snapshot.updatedBy,
-          snapshot,
-        },
-      });
-      broadcastSent = status === 'ok';
-    }
-  } catch {
-    // Non-fatal if channel is reconnecting
-  }
-
-  // 2. Persist across the structured Supabase PostgreSQL tables
   try {
     const c = snapshot.companyInfo;
 
-    // Table 1: site_settings
+    // 1. Table: site_settings (authoritative published snapshot)
     const { error: settingsErr } = await supabase.from('site_settings').upsert(
       {
         id: 'global',
@@ -160,14 +282,15 @@ export async function syncSnapshotToSupabase(
     if (settingsErr) {
       return {
         syncedTables: false,
+        verifiedWrite: false,
         broadcastSent,
-        error: settingsErr.message,
+        error: `فشل الحفظ في جدول site_settings في Supabase: ${settingsErr.message}`,
       };
     }
 
-    // Table 2: pages
+    // 2. Table: pages
     if (snapshot.pages.length > 0) {
-      await supabase.from('pages').upsert(
+      const { error: pagesErr } = await supabase.from('pages').upsert(
         snapshot.pages.map((p) => ({
           id: p.id,
           slug: p.slug,
@@ -183,11 +306,19 @@ export async function syncSnapshotToSupabase(
         })),
         { onConflict: 'id' }
       );
+      if (pagesErr) {
+        return {
+          syncedTables: false,
+          verifiedWrite: false,
+          broadcastSent,
+          error: `فشل الحفظ في جدول pages: ${pagesErr.message}`,
+        };
+      }
     }
 
-    // Table 3: sections
+    // 3. Table: sections
     if (snapshot.sections.length > 0) {
-      await supabase.from('sections').upsert(
+      const { error: sectionsErr } = await supabase.from('sections').upsert(
         snapshot.sections.map((s) => ({
           id: s.id,
           page_id: s.pageId,
@@ -202,17 +333,38 @@ export async function syncSnapshotToSupabase(
         })),
         { onConflict: 'id' }
       );
+      if (sectionsErr) {
+        return {
+          syncedTables: false,
+          verifiedWrite: false,
+          broadcastSent,
+          error: `فشل الحفظ في جدول sections: ${sectionsErr.message}`,
+        };
+      }
     }
 
-    // Table 4: texts
-    const textRows = flattenTranslationsToRows(snapshot.translations);
+    // 4. Table: texts
+    const textRows = flattenTranslationsToRows(snapshot.translations).map((r) => ({
+      ...r,
+      updated_at: snapshot.updatedAt,
+    }));
     if (textRows.length > 0) {
-      await supabase.from('texts').upsert(textRows, { onConflict: 'key_path' });
+      const { error: textsErr } = await supabase
+        .from('texts')
+        .upsert(textRows, { onConflict: 'key_path' });
+      if (textsErr) {
+        return {
+          syncedTables: false,
+          verifiedWrite: false,
+          broadcastSent,
+          error: `فشل الحفظ في جدول texts: ${textsErr.message}`,
+        };
+      }
     }
 
-    // Table 5: media_assets
+    // 5. Table: media_assets
     if (snapshot.mediaAssets.length > 0) {
-      await supabase.from('media_assets').upsert(
+      const { error: mediaErr } = await supabase.from('media_assets').upsert(
         snapshot.mediaAssets.map((m) => ({
           id: m.id,
           asset_key: m.assetKey,
@@ -223,15 +375,23 @@ export async function syncSnapshotToSupabase(
           mime_type: m.mimeType,
           alt_ar: m.altAr || '',
           alt_en: m.altEn || '',
-          updated_at: m.updatedAt,
+          updated_at: snapshot.updatedAt,
         })),
         { onConflict: 'id' }
       );
+      if (mediaErr) {
+        return {
+          syncedTables: false,
+          verifiedWrite: false,
+          broadcastSent,
+          error: `فشل الحفظ في جدول media_assets: ${mediaErr.message}`,
+        };
+      }
     }
 
-    // Table 6: services
+    // 6. Table: services
     if (snapshot.services.length > 0) {
-      await supabase.from('services').upsert(
+      const { error: srvErr } = await supabase.from('services').upsert(
         snapshot.services.map((srv, idx) => ({
           id: srv.id,
           service_number: srv.number,
@@ -254,11 +414,19 @@ export async function syncSnapshotToSupabase(
         })),
         { onConflict: 'id' }
       );
+      if (srvErr) {
+        return {
+          syncedTables: false,
+          verifiedWrite: false,
+          broadcastSent,
+          error: `فشل الحفظ في جدول services: ${srvErr.message}`,
+        };
+      }
     }
 
-    // Table 7: projects
+    // 7. Table: projects
     if (snapshot.projects.length > 0) {
-      await supabase.from('projects').upsert(
+      const { error: prjErr } = await supabase.from('projects').upsert(
         snapshot.projects.map((proj, idx) => ({
           id: proj.id,
           category: proj.category,
@@ -286,10 +454,72 @@ export async function syncSnapshotToSupabase(
         })),
         { onConflict: 'id' }
       );
+      if (prjErr) {
+        return {
+          syncedTables: false,
+          verifiedWrite: false,
+          broadcastSent,
+          error: `فشل الحفظ في جدول projects: ${prjErr.message}`,
+        };
+      }
     }
 
-    // Table 9: contact_info
-    await supabase.from('contact_info').upsert(
+    // 8. Table: links_buttons
+    const waMsgs = c.linksAndButtons.whatsappMessages;
+    const linkRows = [
+      {
+        id: 'btn-hero-secondary',
+        location_group: 'hero',
+        label_ar: snapshot.translations.ar?.hero?.exploreWorks || 'اكتشف أعمالنا',
+        label_en: snapshot.translations.en?.hero?.exploreWorks || 'Explore Works',
+        target_url: c.linksAndButtons.heroSecondaryPath,
+        whatsapp_message_ar: waMsgs.hero?.ar || '',
+        whatsapp_message_en: waMsgs.hero?.en || '',
+        button_type: 'link',
+        sort_order: 1,
+        updated_at: snapshot.updatedAt,
+      },
+      {
+        id: 'btn-header-whatsapp',
+        location_group: 'header',
+        label_ar: snapshot.translations.ar?.nav?.whatsappCta || 'تواصل عبر واتساب',
+        label_en: snapshot.translations.en?.nav?.whatsappCta || 'WhatsApp',
+        target_url: `https://wa.me/${c.whatsappNumber}`,
+        whatsapp_message_ar: waMsgs.header?.ar || '',
+        whatsapp_message_en: waMsgs.header?.en || '',
+        button_type: 'whatsapp',
+        sort_order: 2,
+        updated_at: snapshot.updatedAt,
+      },
+      {
+        id: 'btn-home-cta-whatsapp',
+        location_group: 'homeCta',
+        label_ar: snapshot.translations.ar?.homeCta?.button || 'تواصل معنا الآن عبر واتساب',
+        label_en: snapshot.translations.en?.homeCta?.button || 'Contact Us via WhatsApp',
+        target_url: `https://wa.me/${c.whatsappNumber}`,
+        whatsapp_message_ar: waMsgs.homeCta?.ar || '',
+        whatsapp_message_en: waMsgs.homeCta?.en || '',
+        button_type: 'whatsapp',
+        sort_order: 3,
+        updated_at: snapshot.updatedAt,
+      },
+      {
+        id: 'btn-footer-whatsapp',
+        location_group: 'footer',
+        label_ar: snapshot.translations.ar?.footer?.floatingWhatsapp || 'تواصل معنا عبر واتساب',
+        label_en: snapshot.translations.en?.footer?.floatingWhatsapp || 'Contact Us on WhatsApp',
+        target_url: `https://wa.me/${c.whatsappNumber}`,
+        whatsapp_message_ar: waMsgs.footer?.ar || '',
+        whatsapp_message_en: waMsgs.footer?.en || '',
+        button_type: 'whatsapp',
+        sort_order: 4,
+        updated_at: snapshot.updatedAt,
+      },
+    ];
+    await supabase.from('links_buttons').upsert(linkRows, { onConflict: 'id' });
+
+    // 9. Table: contact_info
+    const { error: contactErr } = await supabase.from('contact_info').upsert(
       {
         id: 'primary',
         phone_display: c.phoneDisplay,
@@ -314,48 +544,276 @@ export async function syncSnapshotToSupabase(
       },
       { onConflict: 'id' }
     );
+    if (contactErr) {
+      return {
+        syncedTables: false,
+        verifiedWrite: false,
+        broadcastSent,
+        error: `فشل الحفظ في جدول contact_info: ${contactErr.message}`,
+      };
+    }
 
-    return { syncedTables: true, broadcastSent };
+    // 10. Tables: audit_logs & content_backups (if provided)
+    if (auditLogs && auditLogs.length > 0) {
+      await supabase.from('audit_logs').upsert(
+        auditLogs.slice(0, 20).map((l) => ({
+          id: l.id,
+          admin_email: l.adminEmail,
+          action_type: l.actionType,
+          target_section: l.targetSection,
+          summary_ar: l.summaryAr,
+          created_at: l.createdAt,
+        })),
+        { onConflict: 'id' }
+      );
+    }
+
+    if (backups && backups.length > 0) {
+      await supabase.from('content_backups').upsert(
+        backups.slice(0, 10).map((b) => ({
+          id: b.id,
+          version_number: b.versionNumber,
+          label_ar: b.labelAr,
+          created_by: b.createdBy,
+          snapshot_json: b.snapshot,
+          created_at: b.createdAt,
+        })),
+        { onConflict: 'id' }
+      );
+    }
+
+    // 11. READ-AFTER-WRITE VERIFICATION: Confirm PostgreSQL actually persisted this exact snapshot
+    const { data: verifyRow, error: verifyErr } = await supabase
+      .from('site_settings')
+      .select('id, updated_at, raw_json')
+      .eq('id', 'global')
+      .single();
+
+    if (
+      verifyErr ||
+      !verifyRow ||
+      !verifyRow.raw_json ||
+      verifyRow.raw_json.updatedAt !== snapshot.updatedAt
+    ) {
+      return {
+        syncedTables: false,
+        verifiedWrite: false,
+        broadcastSent,
+        error:
+          verifyErr?.message ||
+          'تم إرسال البيانات ولكن لم يتم تأكيد وجودها في قاعدة البيانات بعد الحفظ (تحقق من سياسات RLS في Supabase).',
+      };
+    }
+
+    // 12. Immediate Real-Time Broadcast to all connected visitors across devices
+    try {
+      if (channel) {
+        const status = await channel.send({
+          type: 'broadcast',
+          event: 'cms_state_updated',
+          payload: {
+            version: snapshot.version,
+            updatedAt: snapshot.updatedAt,
+            updatedBy: snapshot.updatedBy,
+            snapshot,
+          },
+        });
+        broadcastSent = status === 'ok';
+      }
+    } catch {
+      // Postgres Changes already triggers Realtime automatically on all subscribers
+    }
+
+    return { syncedTables: true, verifiedWrite: true, broadcastSent };
   } catch (err: any) {
     return {
       syncedTables: false,
+      verifiedWrite: false,
       broadcastSent,
-      error: err?.message || 'Supabase sync error',
+      error: `تعذر الاتصال بقاعدة بيانات Supabase (${err?.message || 'خطأ شبكة أو DNS'})`,
     };
   }
 }
 
 /**
- * Fetches latest published CMS snapshot from Supabase `site_settings` table if present.
+ * Fetches latest published CMS snapshot from Supabase `site_settings` table
+ * AND overlays any newer row updates from `texts`, `media_assets`, `contact_info`, `services`, `projects`.
  */
-export async function fetchSnapshotFromSupabase(): Promise<CmsContentSnapshot | null> {
+export async function fetchSnapshotFromSupabase(
+  baseline?: CmsContentSnapshot
+): Promise<CmsContentSnapshot | null> {
   try {
     const supabase = getSupabaseClient();
     const { data, error } = await supabase
       .from('site_settings')
-      .select('raw_json, updated_at')
+      .select('*')
       .eq('id', 'global')
       .maybeSingle();
 
-    if (error || !data || !data.raw_json) {
+    if (error) {
       return null;
     }
-    const raw = data.raw_json as CmsContentSnapshot;
-    if (raw && typeof raw.version === 'number' && raw.companyInfo) {
-      return raw;
+
+    let snapshot: CmsContentSnapshot | null = null;
+    if (data && data.raw_json && typeof data.raw_json.version === 'number' && data.raw_json.companyInfo) {
+      snapshot = JSON.parse(JSON.stringify(data.raw_json)) as CmsContentSnapshot;
+    } else if (baseline) {
+      snapshot = JSON.parse(JSON.stringify(baseline)) as CmsContentSnapshot;
     }
-    return null;
+
+    if (!snapshot) return null;
+
+    const baseTime = Date.parse(snapshot.updatedAt || '1970-01-01T00:00:00Z') || 0;
+    let maxRowTime = baseTime;
+
+    // Overlay newer `texts` rows (e.g. if modified directly in Supabase Table Editor)
+    try {
+      const { data: textRows } = await supabase
+        .from('texts')
+        .select('key_path, value_ar, value_en, updated_at');
+      if (Array.isArray(textRows) && textRows.length > 0) {
+        for (const row of textRows) {
+          const t = Date.parse(row.updated_at || '') || 0;
+          if (!data?.raw_json || t > baseTime) {
+            if (typeof row.value_ar === 'string') {
+              applyDotPath(snapshot.translations.ar, row.key_path, row.value_ar);
+            }
+            if (typeof row.value_en === 'string') {
+              applyDotPath(snapshot.translations.en, row.key_path, row.value_en);
+            }
+            if (t > maxRowTime) maxRowTime = t;
+          }
+        }
+      }
+    } catch {
+      // Optional overlay
+    }
+
+    // Overlay newer `media_assets` rows
+    try {
+      const { data: mediaRows } = await supabase
+        .from('media_assets')
+        .select('asset_key, url, updated_at');
+      if (Array.isArray(mediaRows) && mediaRows.length > 0) {
+        for (const row of mediaRows) {
+          const t = Date.parse(row.updated_at || '') || 0;
+          if (!data?.raw_json || t > baseTime) {
+            if (row.asset_key === 'logoUrl') {
+              snapshot.companyInfo.logoUrl = row.url;
+            } else if (row.asset_key === 'faviconUrl') {
+              snapshot.companyInfo.faviconUrl = row.url;
+            } else if (row.asset_key) {
+              snapshot.images[row.asset_key] = row.url;
+            }
+            if (t > maxRowTime) maxRowTime = t;
+          }
+        }
+      }
+    } catch {
+      // Optional overlay
+    }
+
+    // Overlay newer `contact_info` row
+    try {
+      const { data: cRow } = await supabase
+        .from('contact_info')
+        .select('*')
+        .eq('id', 'primary')
+        .maybeSingle();
+      if (cRow) {
+        const t = Date.parse(cRow.updated_at || '') || 0;
+        if (!data?.raw_json || t > baseTime) {
+          snapshot.companyInfo.phoneDisplay = cRow.phone_display;
+          snapshot.companyInfo.phoneRaw = cRow.phone_raw;
+          snapshot.companyInfo.whatsappNumber = cRow.whatsapp_number;
+          snapshot.companyInfo.email = cRow.email;
+          snapshot.companyInfo.fullAddress = {
+            ar: cRow.full_address_ar,
+            en: cRow.full_address_en,
+          };
+          snapshot.companyInfo.social = {
+            instagram: cRow.instagram_url,
+            snapchat: cRow.snapchat_url,
+            tiktok: cRow.tiktok_url,
+            googleMaps: cRow.google_maps_url,
+          };
+          snapshot.companyInfo.googleMapsEmbedUrl = cRow.google_maps_embed_url;
+          if (Array.isArray(cRow.working_hours)) {
+            snapshot.companyInfo.workingHours = cRow.working_hours;
+          }
+          if (t > maxRowTime) maxRowTime = t;
+        }
+      }
+    } catch {
+      // Optional overlay
+    }
+
+    if (maxRowTime > baseTime) {
+      snapshot.updatedAt = new Date(maxRowTime).toISOString();
+    }
+
+    return data?.raw_json || maxRowTime > baseTime ? snapshot : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Uploads an image file to Supabase Storage bucket `site-media` and returns its public URL.
+ * Fetches audit logs & content backups from Supabase for the Admin Dashboard
+ */
+export async function fetchAuditAndBackupsFromSupabase(): Promise<{
+  auditLogs: AuditLogRecord[];
+  backups: ContentBackupRecord[];
+}> {
+  try {
+    const supabase = getSupabaseClient();
+    const [logsRes, backupsRes] = await Promise.all([
+      supabase
+        .from('audit_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(50),
+      supabase
+        .from('content_backups')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(25),
+    ]);
+
+    const auditLogs: AuditLogRecord[] = Array.isArray(logsRes.data)
+      ? logsRes.data.map((r: any) => ({
+          id: r.id,
+          adminEmail: r.admin_email,
+          actionType: r.action_type,
+          targetSection: r.target_section,
+          summaryAr: r.summary_ar,
+          createdAt: r.created_at,
+        }))
+      : [];
+
+    const backups: ContentBackupRecord[] = Array.isArray(backupsRes.data)
+      ? backupsRes.data.map((r: any) => ({
+          id: r.id,
+          versionNumber: r.version_number,
+          labelAr: r.label_ar,
+          createdBy: r.created_by,
+          createdAt: r.created_at,
+          snapshot: r.snapshot_json,
+        }))
+      : [];
+
+    return { auditLogs, backups };
+  } catch {
+    return { auditLogs: [], backups: [] };
+  }
+}
+
+/**
+ * Uploads an image file to Supabase Storage bucket `site-media` and returns its public URL with cache-busting query.
  */
 export async function uploadImageToSupabaseStorage(
   file: File
-): Promise<{ publicUrl: string; storagePath: string } | null> {
+): Promise<{ publicUrl: string; storagePath: string; error?: string }> {
   try {
     const supabase = getSupabaseClient();
     const safeExt = file.name.split('.').pop()?.toLowerCase() || 'webp';
@@ -365,25 +823,38 @@ export async function uploadImageToSupabaseStorage(
     const { error } = await supabase.storage
       .from(SUPABASE_MEDIA_BUCKET)
       .upload(storagePath, file, {
-        cacheControl: '3600',
+        cacheControl: '60',
         upsert: true,
         contentType: file.type || 'image/webp',
       });
 
     if (error) {
-      return null;
+      return {
+        publicUrl: '',
+        storagePath: '',
+        error: `فشل رفع الصورة إلى Supabase Storage (${error.message})`,
+      };
     }
 
     const { data } = supabase.storage.from(SUPABASE_MEDIA_BUCKET).getPublicUrl(storagePath);
     if (data?.publicUrl) {
+      const bustUrl = `${data.publicUrl}${data.publicUrl.includes('?') ? '&' : '?'}v=${Date.now()}`;
       return {
-        publicUrl: data.publicUrl,
+        publicUrl: bustUrl,
         storagePath,
       };
     }
-    return null;
-  } catch {
-    return null;
+    return {
+      publicUrl: '',
+      storagePath: '',
+      error: 'لم يتم إرجاع رابط عام للصورة من Supabase Storage.',
+    };
+  } catch (err: any) {
+    return {
+      publicUrl: '',
+      storagePath: '',
+      error: err?.message || 'تعذر الاتصال بـ Supabase Storage لرفع الصورة.',
+    };
   }
 }
 

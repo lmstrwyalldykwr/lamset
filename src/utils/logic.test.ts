@@ -184,3 +184,61 @@ test('CMS snapshot engine builds and applies live content mutations without losi
   assert.equal(COMPANY_INFO.experienceYears, 15);
 });
 
+test('CMS reconciliation prefers authoritative DB state over unverified cache and propagates replaced image URLs', async () => {
+  const {
+    buildSnapshotFromLiveModules,
+    reconcileAuthoritativeSnapshot,
+    propagateImageReplacementInSnapshot,
+    isStaticHost,
+  } = await import('../cms/cmsState');
+
+  assert.equal(isStaticHost('lamset.vercel.app'), true);
+  assert.equal(isStaticHost('localhost'), false);
+
+  const localStale = buildSnapshotFromLiveModules();
+  localStale.version = 10;
+  localStale.updatedAt = '2026-01-01T00:00:00.000Z';
+  localStale.translations.ar.hero.title = 'عنوان مؤقت غير محفوظ';
+
+  const dbSnapshot = buildSnapshotFromLiveModules();
+  dbSnapshot.version = 2;
+  dbSnapshot.updatedAt = '2026-05-01T12:00:00.000Z';
+  dbSnapshot.translations.ar.hero.title = 'العنوان المنشور من قاعدة البيانات';
+
+  // Even if local cache had a higher version number, unverified cache never blocks DB state
+  const reconciled = reconcileAuthoritativeSnapshot(localStale, dbSnapshot, false);
+  assert.equal(
+    reconciled.translations.ar.hero.title,
+    'العنوان المنشور من قاعدة البيانات'
+  );
+
+  // Even if both are DB-verified, newer updatedAt timestamp wins
+  const reconciledVerified = reconcileAuthoritativeSnapshot(
+    localStale,
+    dbSnapshot,
+    true
+  );
+  assert.equal(
+    reconciledVerified.translations.ar.hero.title,
+    'العنوان المنشور من قاعدة البيانات'
+  );
+
+  // Image propagation updates matching service.image, relatedImages, project.coverImage, and mediaAssets
+  const oldImg = dbSnapshot.images.homeDecor1;
+  const newImg = 'https://example.supabase.co/storage/v1/object/public/site-media/uploads/new.webp?v=123';
+  dbSnapshot.images.homeDecor1 = newImg;
+  const propagated = propagateImageReplacementInSnapshot(
+    dbSnapshot,
+    oldImg,
+    newImg,
+    'homeDecor1'
+  );
+
+  const matchingService = propagated.services.find((s) => s.id === 'home-decoration');
+  assert.equal(matchingService?.image, newImg);
+  assert.equal(matchingService?.relatedImages[0], newImg);
+
+  const matchingAsset = propagated.mediaAssets.find((a) => a.assetKey === 'homeDecor1');
+  assert.equal(matchingAsset?.url, newImg);
+});
+

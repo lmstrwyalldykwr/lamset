@@ -36,13 +36,16 @@ import {
 import {
   buildSnapshotFromLiveModules,
   getAdminSessionToken,
+  isStaticHost,
+  propagateImageReplacementInSnapshot,
   publishCmsSnapshot,
+  runSupabaseDiagnostics,
   setAdminSessionToken,
   useCmsState,
 } from '../cms/cmsState';
 import {
+  fetchAuditAndBackupsFromSupabase,
   getSupabaseStatus,
-  syncSnapshotToSupabase,
   uploadImageToSupabaseStorage,
 } from '../cms/supabaseClient';
 import {
@@ -288,10 +291,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     }, 4500);
   };
 
-  // Sync draft when liveCms version updates
+  // Sync draft when liveCms version or updatedAt updates from authoritative DB
   useEffect(() => {
     setDraft(JSON.parse(JSON.stringify(liveCms.snapshot)));
-  }, [liveCms.snapshot.version]);
+  }, [liveCms.snapshot.version, liveCms.snapshot.updatedAt]);
 
   // Verify existing session token on mount
   useEffect(() => {
@@ -312,21 +315,31 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
   // Load full admin dashboard data (audit logs & backups) once authenticated
   const fetchAdminMetadata = async () => {
-    try {
-      const res = await fetch('/api/cms/state');
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = await res.json();
-        if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
-        if (Array.isArray(data.backups)) setBackups(data.backups);
-        if (Array.isArray(data.admins) && data.admins[0]?.email) {
-          setAdminEmail(data.admins[0].email);
+    if (!isStaticHost()) {
+      try {
+        const res = await fetch('/api/cms/state', { cache: 'no-store' });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json();
+          if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
+          if (Array.isArray(data.backups)) setBackups(data.backups);
+          if (Array.isArray(data.admins) && data.admins[0]?.email) {
+            setAdminEmail(data.admins[0].email);
+          }
+          return;
         }
-        return;
+      } catch {
+        // Fallback to Supabase metadata
       }
-    } catch {
-      // Fallback to liveCms in-memory/local metadata
     }
+
+    const sbMeta = await fetchAuditAndBackupsFromSupabase();
+    if (sbMeta.auditLogs.length > 0 || sbMeta.backups.length > 0) {
+      setAuditLogs(sbMeta.auditLogs);
+      setBackups(sbMeta.backups);
+      return;
+    }
+
     if (Array.isArray(liveCms.auditLogs)) setAuditLogs(liveCms.auditLogs);
     if (Array.isArray(liveCms.backups)) setBackups(liveCms.backups);
   };
@@ -335,7 +348,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     if (isAuthenticated) {
       fetchAdminMetadata();
     }
-  }, [isAuthenticated, liveCms.snapshot.version]);
+  }, [isAuthenticated, liveCms.snapshot.version, liveCms.snapshot.updatedAt]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -393,14 +406,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         setDraft(JSON.parse(JSON.stringify(result.snapshot)));
         showToast(
           'success',
-          'تم الحفظ والنشر بنجاح! جميع التعديلات ظهرت فوراً على الموقع المباشر.'
+          result.message ||
+            'تم الحفظ والنشر بنجاح! جميع التعديلات ظهرت فوراً على الموقع المباشر.'
         );
         fetchAdminMetadata();
       } else {
-        showToast('error', result.error || 'حدث خطأ أثناء حفظ التعديلات.');
+        showToast(
+          'error',
+          result.error ||
+            'فشل حفظ التعديلات في قاعدة بيانات Supabase! تأكد من الاتصال بقاعدة البيانات قبل المعاينة.'
+        );
       }
     } catch {
-      showToast('error', 'حدث خطأ غير متوقع أثناء الحفظ.');
+      showToast('error', 'حدث خطأ غير متوقع أثناء الحفظ في قاعدة البيانات.');
     } finally {
       setIsSaving(false);
     }
@@ -456,52 +474,90 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     setUploadingMedia(true);
     try {
       const token = getAdminSessionToken();
+      const staticHost = isStaticHost();
       let finalUrl = '';
+      let sbUploadError = '';
 
-      // 1. Upload to Backend persistent storage (/public/images/uploads/)
-      if (token) {
-        const res = await fetch('/api/admin/media/upload', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            assetKey: `${pendingMediaUpload.targetType}_${pendingMediaUpload.targetKey}`,
-            fileName: pendingMediaUpload.fileName,
-            mimeType: pendingMediaUpload.mimeType,
-            base64Data: pendingMediaUpload.dataUrl,
-            labelAr: pendingMediaUpload.fileName,
-          }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.url) finalUrl = data.url;
+      // 1. Upload to Express persistent storage ONLY when running on full-stack Node host
+      if (token && !staticHost) {
+        try {
+          const res = await fetch('/api/admin/media/upload', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              assetKey: `${pendingMediaUpload.targetType}_${pendingMediaUpload.targetKey}`,
+              fileName: pendingMediaUpload.fileName,
+              mimeType: pendingMediaUpload.mimeType,
+              base64Data: pendingMediaUpload.dataUrl,
+              labelAr: pendingMediaUpload.fileName,
+            }),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const data = await res.json();
+            if (data.url) finalUrl = data.url;
+          }
+        } catch {
+          // Proceed directly to Supabase Storage upload
         }
       }
 
-      // 2. Also upload to Supabase Storage bucket `site-media` if accessible from client browser
+      // 2. Upload directly to Supabase Storage bucket `site-media`
       if (pendingMediaUpload.file) {
         const sbUpload = await uploadImageToSupabaseStorage(pendingMediaUpload.file);
-        if (!finalUrl && sbUpload && sbUpload.publicUrl) {
-          finalUrl = sbUpload.publicUrl;
+        if (sbUpload.publicUrl) {
+          // On static production hosts, always prefer the global Supabase Storage CDN URL
+          if (staticHost || !finalUrl) {
+            finalUrl = sbUpload.publicUrl;
+          }
+        } else if (sbUpload.error) {
+          sbUploadError = sbUpload.error;
         }
       }
 
       if (!finalUrl) {
-        finalUrl = pendingMediaUpload.dataUrl;
+        showToast(
+          'error',
+          sbUploadError ||
+            'فشل رفع الصورة إلى حاوية site-media في Supabase. تأكد من الاتصال وصلاحيات Storage.'
+        );
+        return;
       }
 
-      // 3. Apply new image URL into draft and publish immediately
-      const nextDraft: CmsContentSnapshot = JSON.parse(JSON.stringify(draft));
+      // 3. Apply new image URL into draft (propagating shared image replacements) and publish
+      let nextDraft: CmsContentSnapshot = JSON.parse(JSON.stringify(draft));
       const { targetType, targetKey } = pendingMediaUpload;
 
       if (targetType === 'image_key') {
+        const oldUrl = (nextDraft.images as Record<string, string>)[targetKey] || '';
         (nextDraft.images as Record<string, string>)[targetKey] = finalUrl;
+        nextDraft = propagateImageReplacementInSnapshot(
+          nextDraft,
+          oldUrl,
+          finalUrl,
+          targetKey
+        );
       } else if (targetType === 'logo') {
+        const oldUrl = nextDraft.companyInfo.logoUrl || '';
         nextDraft.companyInfo.logoUrl = finalUrl;
+        nextDraft = propagateImageReplacementInSnapshot(
+          nextDraft,
+          oldUrl,
+          finalUrl,
+          'logoUrl'
+        );
       } else if (targetType === 'favicon') {
+        const oldUrl = nextDraft.companyInfo.faviconUrl || '';
         nextDraft.companyInfo.faviconUrl = finalUrl;
+        nextDraft = propagateImageReplacementInSnapshot(
+          nextDraft,
+          oldUrl,
+          finalUrl,
+          'faviconUrl'
+        );
       } else if (targetType === 'service_main') {
         const srv = nextDraft.services.find((s) => s.id === targetKey);
         if (srv) {
@@ -533,7 +589,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         nextDraft
       );
     } catch {
-      showToast('error', 'فشل رفع الصورة، يرجى المحاولة مرة أخرى.');
+      showToast('error', 'فشل رفع الصورة إلى السحابة، يرجى التحقق من اتصال Supabase.');
     } finally {
       setUploadingMedia(false);
     }
@@ -987,10 +1043,32 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
           </div>
 
           <div className="flex items-center gap-2.5">
-            {/* Real-time status badge */}
-            <div className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1D38] border border-emerald-500/35 text-emerald-300 text-xs">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span>التحديث اللحظي نشط</span>
+            {/* Real-time & Database Live Status Badge */}
+            <div
+              className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1D38] border text-xs ${
+                liveCms.supabaseConnected
+                  ? 'border-emerald-500/35 text-emerald-300'
+                  : liveCms.supabaseDiagnostics?.dnsOrNetworkError
+                  ? 'border-red-500/45 text-red-300'
+                  : 'border-amber-500/40 text-amber-300'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  liveCms.supabaseConnected
+                    ? 'bg-emerald-400 animate-pulse'
+                    : liveCms.supabaseDiagnostics?.dnsOrNetworkError
+                    ? 'bg-red-400'
+                    : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              <span>
+                {liveCms.supabaseConnected
+                  ? 'متصل بـ Supabase Real-Time'
+                  : liveCms.supabaseDiagnostics?.dnsOrNetworkError
+                  ? 'تعذر الاتصال بـ Supabase'
+                  : 'جاري فحص الاتصال...'}
+              </span>
             </div>
 
             {/* Preview Live Website */}
@@ -1070,12 +1148,24 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
           <div className="bg-[#FFFFFF] rounded-2xl p-4 border border-[#B8A98C]/35 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-[#071A35]">حالة المزامنة</span>
-              <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
-                Real-Time متصل
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                  liveCms.supabaseConnected
+                    ? 'text-emerald-700 bg-emerald-100'
+                    : liveCms.supabaseDiagnostics?.dnsOrNetworkError
+                    ? 'text-red-700 bg-red-100'
+                    : 'text-amber-700 bg-amber-100'
+                }`}
+              >
+                {liveCms.supabaseConnected
+                  ? 'Supabase متصل'
+                  : liveCms.supabaseDiagnostics?.dnsOrNetworkError
+                  ? 'انقطاع الاتصال'
+                  : 'قيد الفحص'}
               </span>
             </div>
             <p className="text-xs text-[#292B30]/75 leading-relaxed">
-              أي تعديل تقوم بحفظه يُنشر لحظياً على الموقع الحقيقي دون الحاجة إلى إعادة بناء الموقع.
+              أي تعديل تقوم بحفظه يُكتب أولاً في قاعدة بيانات Supabase ثم يُنشر لحظياً على الموقع الحقيقي لجميع الزوار.
             </p>
             <button
               type="button"
@@ -1094,6 +1184,122 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
           {/* TAB 1: OVERVIEW & REAL-TIME / SUPABASE STATUS */}
           {activeTab === 'overview' && (
             <div className="space-y-6">
+              {/* Live Supabase Diagnostics Alert / Card */}
+              <div
+                className={`rounded-2xl p-5 border space-y-4 ${
+                  liveCms.supabaseDiagnostics?.reachable &&
+                  liveCms.supabaseDiagnostics?.tablesReady &&
+                  liveCms.supabaseDiagnostics?.storageReady
+                    ? 'bg-emerald-50/70 border-emerald-300'
+                    : liveCms.supabaseDiagnostics
+                    ? 'bg-red-50/90 border-red-300'
+                    : 'bg-[#FFFFFF] border-[#B8A98C]/35'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold text-[#071A35]">
+                      فحص الربط المباشر مع Supabase (نفس المصدر للموقع المنشور ولوحة التحكم)
+                    </h3>
+                    <p className="text-xs text-[#292B30]/80 mt-0.5" dir="ltr">
+                      {sbStatus.url} · bucket: {sbStatus.bucket}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await runSupabaseDiagnostics();
+                      if (res.reachable && res.tablesReady && res.storageReady) {
+                        showToast('success', 'جميع خدمات Supabase متصلة وتعمل بشكل سليم!');
+                      } else {
+                        showToast('error', res.errorDetail || 'تم رصد مشكلة في الاتصال بـ Supabase.');
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-[#071A35] text-[#DCC18A] text-xs font-bold flex items-center gap-2 hover:bg-[#0B1D38] cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[#C9A45C]" />
+                    <span>فحص الاتصال الحي الآن</span>
+                  </button>
+                </div>
+
+                {liveCms.supabaseDiagnostics?.errorDetail && (
+                  <div className="p-3.5 rounded-xl bg-red-950/90 text-red-100 border border-red-500/50 text-xs leading-relaxed flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-bold">تنبيه حرج: التعديلات لن تظهر للزوار حالياً</p>
+                      <p>{liveCms.supabaseDiagnostics.errorDetail}</p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3 rounded-xl bg-[#FFFFFF] border border-[#B8A98C]/35">
+                    <span className="text-[#292B30]/70 block">خادم Supabase و DNS</span>
+                    <strong
+                      className={
+                        liveCms.supabaseDiagnostics?.reachable
+                          ? 'text-emerald-700'
+                          : 'text-red-700'
+                      }
+                    >
+                      {liveCms.supabaseDiagnostics
+                        ? liveCms.supabaseDiagnostics.reachable
+                          ? 'متصل'
+                          : 'غير قابل للوصول'
+                        : 'قيد الفحص'}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#FFFFFF] border border-[#B8A98C]/35">
+                    <span className="text-[#292B30]/70 block">الجداول الـ 12</span>
+                    <strong
+                      className={
+                        liveCms.supabaseDiagnostics?.tablesReady
+                          ? 'text-emerald-700'
+                          : 'text-red-700'
+                      }
+                    >
+                      {liveCms.supabaseDiagnostics
+                        ? liveCms.supabaseDiagnostics.tablesReady
+                          ? 'جاهزة ومفتوحة للقراءة/الكتابة'
+                          : `مفقودة/محجوبة (${liveCms.supabaseDiagnostics.missingTables.length})`
+                        : 'قيد الفحص'}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#FFFFFF] border border-[#B8A98C]/35">
+                    <span className="text-[#292B30]/70 block">حاوية الصور (site-media)</span>
+                    <strong
+                      className={
+                        liveCms.supabaseDiagnostics?.storageReady
+                          ? 'text-emerald-700'
+                          : 'text-red-700'
+                      }
+                    >
+                      {liveCms.supabaseDiagnostics
+                        ? liveCms.supabaseDiagnostics.storageReady
+                          ? 'مفعّلة وجاهزة'
+                          : 'غير مهيأة أو محجوبة'
+                        : 'قيد الفحص'}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#FFFFFF] border border-[#B8A98C]/35">
+                    <span className="text-[#292B30]/70 block">البيانات المنشورة (site_settings)</span>
+                    <strong
+                      className={
+                        liveCms.supabaseDiagnostics?.hasPublishedRow
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }
+                    >
+                      {liveCms.supabaseDiagnostics
+                        ? liveCms.supabaseDiagnostics.hasPublishedRow
+                          ? 'منشورة في القاعدة'
+                          : 'غير منشورة بعد'
+                        : 'قيد الفحص'}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+
               <div className="bg-[#FFFFFF] rounded-2xl p-6 border border-[#B8A98C]/35 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
@@ -1107,19 +1313,23 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      disabled={isSaving}
                       onClick={async () => {
                         setIsSaving(true);
-                        const res = await syncSnapshotToSupabase(draft);
+                        const res = await publishCmsSnapshot(
+                          draft,
+                          'مزامنة شاملة لقاعدة بيانات Supabase'
+                        );
                         setIsSaving(false);
-                        if (res.syncedTables || res.broadcastSent) {
+                        if (res.ok && res.supabaseSynced) {
                           showToast(
                             'success',
-                            'تمت المزامنة المباشرة مع سحابة Supabase بنجاح!'
+                            'تمت المزامنة المباشرة مع سحابة Supabase بنجاح وتأكيد الحفظ!'
                           );
                         } else {
                           showToast(
-                            'success',
-                            'تم حفظ البيانات في الخادم المحلي وجاهزة للمزامنة مع Supabase فور تفعيل الجداول.'
+                            'error',
+                            res.error || 'فشلت المزامنة مع قاعدة بيانات Supabase!'
                           );
                         }
                       }}
@@ -1185,34 +1395,48 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                   {[
-                    { name: '1. site_settings', desc: 'إعدادات الموقع، الشعار، الأيقونة، و SEO' },
-                    { name: '2. pages', desc: 'صفحات الموقع (الرئيسية، من نحن، الخدمات، المشاريع، تواصل)' },
-                    { name: '3. sections', desc: 'الأقسام الداخلية، الترتيب، والركائز' },
-                    { name: '4. texts', desc: `جميع نصوص الموقع بالعربية والإنجليزية (${allTranslationEntries.length} مفتاح)` },
-                    { name: '5. media_assets', desc: 'جميع صور الموقع، الخلفيات، ومعرض الأعمال' },
-                    { name: '6. services', desc: `بيانات وصور ومميزات الخدمات (${draft.services.length} خدمات)` },
-                    { name: '7. projects', desc: `بيانات وصور ومواصفات المشاريع (${draft.projects.length} مشاريع)` },
-                    { name: '8. links_buttons', desc: 'نصوص وروابط الأزرار ورسائل واتساب' },
-                    { name: '9. contact_info', desc: 'أرقام الهواتف، الإيميل، العنوان، الخريطة، وساعات العمل' },
-                    { name: '10. admins_roles', desc: 'حسابات الإدارة والصلاحيات وكلمات المرور المشفرة' },
-                    { name: '11. audit_logs', desc: `سجل التعديلات والعمليات (${auditLogs.length} عملية)` },
-                    { name: '12. content_backups', desc: `النسخ الاحتياطية واستعادة الإصدارات (${backups.length} نسخة)` },
-                  ].map((tb) => (
-                    <div
-                      key={tb.name}
-                      className="p-3.5 rounded-xl bg-[#F5F1E8] border border-[#B8A98C]/35 flex flex-col justify-between"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-xs font-bold text-[#071A35]">
-                          {tb.name}
-                        </span>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                          نشط
-                        </span>
+                    { key: 'site_settings', name: '1. site_settings', desc: 'إعدادات الموقع، الشعار، الأيقونة، و SEO' },
+                    { key: 'pages', name: '2. pages', desc: 'صفحات الموقع (الرئيسية، من نحن، الخدمات، المشاريع، تواصل)' },
+                    { key: 'sections', name: '3. sections', desc: 'الأقسام الداخلية، الترتيب، والركائز' },
+                    { key: 'texts', name: '4. texts', desc: `جميع نصوص الموقع بالعربية والإنجليزية (${allTranslationEntries.length} مفتاح)` },
+                    { key: 'media_assets', name: '5. media_assets', desc: 'جميع صور الموقع، الخلفيات، ومعرض الأعمال' },
+                    { key: 'services', name: '6. services', desc: `بيانات وصور ومميزات الخدمات (${draft.services.length} خدمات)` },
+                    { key: 'projects', name: '7. projects', desc: `بيانات وصور ومواصفات المشاريع (${draft.projects.length} مشاريع)` },
+                    { key: 'links_buttons', name: '8. links_buttons', desc: 'نصوص وروابط الأزرار ورسائل واتساب' },
+                    { key: 'contact_info', name: '9. contact_info', desc: 'أرقام الهواتف، الإيميل، العنوان، الخريطة، وساعات العمل' },
+                    { key: 'admins_roles', name: '10. admins_roles', desc: 'حسابات الإدارة والصلاحيات وكلمات المرور المشفرة' },
+                    { key: 'audit_logs', name: '11. audit_logs', desc: `سجل التعديلات والعمليات (${auditLogs.length} عملية)` },
+                    { key: 'content_backups', name: '12. content_backups', desc: `النسخ الاحتياطية واستعادة الإصدارات (${backups.length} نسخة)` },
+                  ].map((tb) => {
+                    const diag = liveCms.supabaseDiagnostics;
+                    const tableOk =
+                      Boolean(diag?.reachable) &&
+                      !diag?.missingTables.includes(tb.key);
+                    return (
+                      <div
+                        key={tb.name}
+                        className="p-3.5 rounded-xl bg-[#F5F1E8] border border-[#B8A98C]/35 flex flex-col justify-between"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-xs font-bold text-[#071A35]">
+                            {tb.name}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
+                              tableOk
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : diag
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {tableOk ? 'نشط ومربوط' : diag ? 'غير متصل' : 'قيد الفحص'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#292B30]/75 mt-1.5">{tb.desc}</p>
                       </div>
-                      <p className="text-xs text-[#292B30]/75 mt-1.5">{tb.desc}</p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {showSqlModal && (
@@ -3353,13 +3577,22 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                         value={imgUrl}
                         onChange={(e) => {
                           const val = e.target.value;
-                          setDraft((prev) => ({
-                            ...prev,
-                            images: {
-                              ...prev.images,
-                              [imgKey]: val,
-                            },
-                          }));
+                          setDraft((prev) => {
+                            const oldUrl = prev.images[imgKey] || '';
+                            const updated = {
+                              ...prev,
+                              images: {
+                                ...prev.images,
+                                [imgKey]: val,
+                              },
+                            };
+                            return propagateImageReplacementInSnapshot(
+                              updated,
+                              oldUrl,
+                              val,
+                              imgKey
+                            );
+                          });
                         }}
                         className="w-full px-3 py-1.5 rounded-lg bg-[#FFFFFF] border border-[#B8A98C]/50 text-xs font-mono"
                       />
