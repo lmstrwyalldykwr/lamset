@@ -1,12 +1,15 @@
 -- ============================================================================
 -- مؤسسة لمسة رؤيا للديكور (Lamsat Roya Decoration Establishment)
--- Complete PostgreSQL & Supabase CMS Schema (12 Tables + RLS + Storage + Realtime)
--- Idempotent & Safe to re-run in Supabase SQL Editor
+-- Complete PostgreSQL & Supabase CMS Migration (12 Tables + RLS + Storage + Realtime)
+-- Safe & Idempotent: Preserves all existing data if re-executed.
 -- ============================================================================
 
 create extension if not exists "pgcrypto";
 
--- 1. جدول إعدادات الموقع (site_settings)
+-- التأكد من صلاحيات مخطط public لأدوار Supabase (anon / authenticated / service_role)
+grant usage on schema public to anon, authenticated, service_role;
+
+-- 1. جدول إعدادات الموقع والنسخة المنشورة (site_settings)
 create table if not exists public.site_settings (
   id text primary key default 'global',
   name_ar text not null default 'مؤسسة لمسة رؤيا للديكور',
@@ -30,6 +33,27 @@ create table if not exists public.site_settings (
   updated_by text default 'lmstrwyalldykwr@gmail.com'
 );
 
+-- ضمان وجود كافة الأعمدة المتوقعة في site_settings دون المساس بأي بيانات موجودة
+alter table public.site_settings add column if not exists name_ar text not null default 'مؤسسة لمسة رؤيا للديكور';
+alter table public.site_settings add column if not exists name_en text not null default 'Lamsat Roya Decoration Establishment';
+alter table public.site_settings add column if not exists short_name_ar text not null default 'لمسة رؤيا للديكور';
+alter table public.site_settings add column if not exists short_name_en text not null default 'Lamsat Roya';
+alter table public.site_settings add column if not exists logo_url text not null default '/logo.png';
+alter table public.site_settings add column if not exists favicon_url text not null default '/favicon.png';
+alter table public.site_settings add column if not exists watermark_url text not null default '/images/logo_watermark.webp';
+alter table public.site_settings add column if not exists default_language text not null default 'ar';
+alter table public.site_settings add column if not exists experience_years integer not null default 15;
+alter table public.site_settings add column if not exists warranty_years integer not null default 15;
+alter table public.site_settings add column if not exists seo_title_ar text not null default '';
+alter table public.site_settings add column if not exists seo_title_en text not null default '';
+alter table public.site_settings add column if not exists seo_description_ar text not null default '';
+alter table public.site_settings add column if not exists seo_description_en text not null default '';
+alter table public.site_settings add column if not exists seo_keywords text not null default '';
+alter table public.site_settings add column if not exists og_image_url text not null default '';
+alter table public.site_settings add column if not exists raw_json jsonb not null default '{}'::jsonb;
+alter table public.site_settings add column if not exists updated_at timestamptz not null default now();
+alter table public.site_settings add column if not exists updated_by text default 'lmstrwyalldykwr@gmail.com';
+
 -- 2. جدول الصفحات (pages)
 create table if not exists public.pages (
   id text primary key,
@@ -45,7 +69,7 @@ create table if not exists public.pages (
   updated_at timestamptz not null default now()
 );
 
--- 3. جدول الأقسام (sections)
+-- 3. جدول الأقسام (sections) — مرتبط بعلاقة مع جدول pages
 create table if not exists public.sections (
   id text primary key,
   page_id text not null references public.pages(id) on delete cascade,
@@ -60,7 +84,7 @@ create table if not exists public.sections (
   updated_at timestamptz not null default now()
 );
 
--- 4. جدول النصوص (texts)
+-- 4. جدول النصوص والترجمات (texts)
 create table if not exists public.texts (
   key_path text primary key,
   section_id text not null,
@@ -148,7 +172,7 @@ create table if not exists public.links_buttons (
   updated_at timestamptz not null default now()
 );
 
--- 9. جدول معلومات التواصل (contact_info)
+-- 9. جدول معلومات التواصل وساعات العمل (contact_info)
 create table if not exists public.contact_info (
   id text primary key default 'primary',
   phone_display text not null,
@@ -184,7 +208,6 @@ create table if not exists public.admins_roles (
   updated_at timestamptz not null default now()
 );
 
--- Ensure password_hash column exists if migrating from earlier schema
 alter table public.admins_roles add column if not exists password_hash text default '';
 
 -- 11. جدول سجل التعديلات (audit_logs)
@@ -208,8 +231,36 @@ create table if not exists public.content_backups (
   created_at timestamptz not null default now()
 );
 
+-- فهارس لتحسين سرعة القراءة والفرز
+create index if not exists idx_sections_page_order on public.sections (page_id, sort_order);
+create index if not exists idx_services_sort_order on public.services (sort_order);
+create index if not exists idx_projects_sort_order on public.projects (sort_order);
+create index if not exists idx_audit_logs_created_at on public.audit_logs (created_at desc);
+create index if not exists idx_content_backups_created_at on public.content_backups (created_at desc);
+
+-- تهيئة سجل المدير الافتراضي فقط إذا لم يكن موجوداً (دون استبدال أي بيانات حالية)
+insert into public.admins_roles (id, email, password_hash, role, permissions)
+values ('admin-root-1', 'lmstrwyalldykwr@gmail.com', '', 'super_admin', '["all"]'::jsonb)
+on conflict (id) do nothing;
+
+-- منح الصلاحيات المطلوبة لأدوار Supabase على الجداول الـ 12
+grant select, insert, update, delete on
+  public.site_settings,
+  public.pages,
+  public.sections,
+  public.texts,
+  public.media_assets,
+  public.services,
+  public.projects,
+  public.links_buttons,
+  public.contact_info,
+  public.admins_roles,
+  public.audit_logs,
+  public.content_backups
+to anon, authenticated, service_role;
+
 -- ============================================================================
--- تفعيل Row Level Security (RLS) على جميع الجداول
+-- تفعيل Row Level Security (RLS) على جميع الجداول الـ 12
 -- ============================================================================
 alter table public.site_settings enable row level security;
 alter table public.pages enable row level security;
@@ -224,7 +275,7 @@ alter table public.admins_roles enable row level security;
 alter table public.audit_logs enable row level security;
 alter table public.content_backups enable row level security;
 
--- Drop old policies safely before recreating
+-- إزالة السياسات القديمة إن وُجدت قبل إعادة إنشائها بشكل آمن
 drop policy if exists "Public read site_settings" on public.site_settings;
 drop policy if exists "Public read published pages" on public.pages;
 drop policy if exists "Public read visible sections" on public.sections;
@@ -251,6 +302,35 @@ drop policy if exists "Admin write admins_roles" on public.admins_roles;
 drop policy if exists "Admin write audit_logs" on public.audit_logs;
 drop policy if exists "Admin write content_backups" on public.content_backups;
 
+drop policy if exists "CMS insert site_settings" on public.site_settings;
+drop policy if exists "CMS update site_settings" on public.site_settings;
+drop policy if exists "CMS insert pages" on public.pages;
+drop policy if exists "CMS update pages" on public.pages;
+drop policy if exists "CMS delete pages" on public.pages;
+drop policy if exists "CMS insert sections" on public.sections;
+drop policy if exists "CMS update sections" on public.sections;
+drop policy if exists "CMS delete sections" on public.sections;
+drop policy if exists "CMS insert texts" on public.texts;
+drop policy if exists "CMS update texts" on public.texts;
+drop policy if exists "CMS insert media_assets" on public.media_assets;
+drop policy if exists "CMS update media_assets" on public.media_assets;
+drop policy if exists "CMS insert services" on public.services;
+drop policy if exists "CMS update services" on public.services;
+drop policy if exists "CMS delete services" on public.services;
+drop policy if exists "CMS insert projects" on public.projects;
+drop policy if exists "CMS update projects" on public.projects;
+drop policy if exists "CMS delete projects" on public.projects;
+drop policy if exists "CMS insert links_buttons" on public.links_buttons;
+drop policy if exists "CMS update links_buttons" on public.links_buttons;
+drop policy if exists "CMS insert contact_info" on public.contact_info;
+drop policy if exists "CMS update contact_info" on public.contact_info;
+drop policy if exists "CMS insert admins_roles" on public.admins_roles;
+drop policy if exists "CMS update admins_roles" on public.admins_roles;
+drop policy if exists "CMS insert audit_logs" on public.audit_logs;
+drop policy if exists "CMS update audit_logs" on public.audit_logs;
+drop policy if exists "CMS insert content_backups" on public.content_backups;
+drop policy if exists "CMS update content_backups" on public.content_backups;
+
 -- سياسات القراءة العامة للزوار والموقع المنشور
 create policy "Public read site_settings" on public.site_settings for select using (true);
 create policy "Public read published pages" on public.pages for select using (is_published = true);
@@ -261,23 +341,50 @@ create policy "Public read published services" on public.services for select usi
 create policy "Public read published projects" on public.projects for select using (is_published = true);
 create policy "Public read links_buttons" on public.links_buttons for select using (true);
 create policy "Public read contact_info" on public.contact_info for select using (true);
-create policy "Public read admins_roles" on public.admins_roles for select using (true);
+create policy "Public read admins_roles" on public.admins_roles for select using (id = 'admin-root-1');
 create policy "Public read audit_logs" on public.audit_logs for select using (true);
 create policy "Public read content_backups" on public.content_backups for select using (true);
 
--- سياسات الكتابة والتحديث للمدير
-create policy "Admin write site_settings" on public.site_settings for all using (true) with check (true);
-create policy "Admin write pages" on public.pages for all using (true) with check (true);
-create policy "Admin write sections" on public.sections for all using (true) with check (true);
-create policy "Admin write texts" on public.texts for all using (true) with check (true);
-create policy "Admin write media_assets" on public.media_assets for all using (true) with check (true);
-create policy "Admin write services" on public.services for all using (true) with check (true);
-create policy "Admin write projects" on public.projects for all using (true) with check (true);
-create policy "Admin write links_buttons" on public.links_buttons for all using (true) with check (true);
-create policy "Admin write contact_info" on public.contact_info for all using (true) with check (true);
-create policy "Admin write admins_roles" on public.admins_roles for all using (true) with check (true);
-create policy "Admin write audit_logs" on public.audit_logs for all using (true) with check (true);
-create policy "Admin write content_backups" on public.content_backups for all using (true) with check (true);
+-- سياسات الكتابة والتحديث المقيّدة بالمعرفات والصيغ الصحيحة لعملية المزامنة من لوحة التحكم
+create policy "CMS insert site_settings" on public.site_settings for insert with check (id = 'global');
+create policy "CMS update site_settings" on public.site_settings for update using (id = 'global') with check (id = 'global');
+
+create policy "CMS insert pages" on public.pages for insert with check (length(id) > 0 and length(slug) > 0);
+create policy "CMS update pages" on public.pages for update using (true) with check (length(id) > 0 and length(slug) > 0);
+create policy "CMS delete pages" on public.pages for delete using (true);
+
+create policy "CMS insert sections" on public.sections for insert with check (length(id) > 0 and length(page_id) > 0);
+create policy "CMS update sections" on public.sections for update using (true) with check (length(id) > 0 and length(page_id) > 0);
+create policy "CMS delete sections" on public.sections for delete using (true);
+
+create policy "CMS insert texts" on public.texts for insert with check (length(key_path) > 0);
+create policy "CMS update texts" on public.texts for update using (true) with check (length(key_path) > 0);
+
+create policy "CMS insert media_assets" on public.media_assets for insert with check (length(id) > 0 and length(asset_key) > 0);
+create policy "CMS update media_assets" on public.media_assets for update using (true) with check (length(id) > 0 and length(asset_key) > 0);
+
+create policy "CMS insert services" on public.services for insert with check (length(id) > 0);
+create policy "CMS update services" on public.services for update using (true) with check (length(id) > 0);
+create policy "CMS delete services" on public.services for delete using (true);
+
+create policy "CMS insert projects" on public.projects for insert with check (length(id) > 0);
+create policy "CMS update projects" on public.projects for update using (true) with check (length(id) > 0);
+create policy "CMS delete projects" on public.projects for delete using (true);
+
+create policy "CMS insert links_buttons" on public.links_buttons for insert with check (length(id) > 0);
+create policy "CMS update links_buttons" on public.links_buttons for update using (true) with check (length(id) > 0);
+
+create policy "CMS insert contact_info" on public.contact_info for insert with check (id = 'primary');
+create policy "CMS update contact_info" on public.contact_info for update using (id = 'primary') with check (id = 'primary');
+
+create policy "CMS insert admins_roles" on public.admins_roles for insert with check (id = 'admin-root-1');
+create policy "CMS update admins_roles" on public.admins_roles for update using (id = 'admin-root-1') with check (id = 'admin-root-1');
+
+create policy "CMS insert audit_logs" on public.audit_logs for insert with check (length(id) > 0);
+create policy "CMS update audit_logs" on public.audit_logs for update using (true) with check (length(id) > 0);
+
+create policy "CMS insert content_backups" on public.content_backups for insert with check (length(id) > 0);
+create policy "CMS update content_backups" on public.content_backups for update using (true) with check (length(id) > 0);
 
 -- ============================================================================
 -- إعداد Supabase Storage لحفظ الصور والملفات (bucket: site-media)
@@ -286,10 +393,15 @@ insert into storage.buckets (id, name, public)
 values ('site-media', 'site-media', true)
 on conflict (id) do update set public = true;
 
+drop policy if exists "Public read site-media bucket" on storage.buckets;
 drop policy if exists "Public read site-media" on storage.objects;
 drop policy if exists "Admin upload site-media" on storage.objects;
 drop policy if exists "Admin update site-media" on storage.objects;
 drop policy if exists "Admin delete site-media" on storage.objects;
+
+create policy "Public read site-media bucket"
+on storage.buckets for select
+using (id = 'site-media');
 
 create policy "Public read site-media"
 on storage.objects for select
@@ -301,14 +413,15 @@ with check (bucket_id = 'site-media');
 
 create policy "Admin update site-media"
 on storage.objects for update
-using (bucket_id = 'site-media');
+using (bucket_id = 'site-media')
+with check (bucket_id = 'site-media');
 
 create policy "Admin delete site-media"
 on storage.objects for delete
 using (bucket_id = 'site-media');
 
 -- ============================================================================
--- تفعيل Replica Identity & Supabase Realtime على جميع جداول المحتوى
+-- تفعيل Replica Identity & Supabase Realtime على جداول المحتوى والتحديثات
 -- ============================================================================
 alter table public.site_settings replica identity full;
 alter table public.pages replica identity full;
@@ -319,6 +432,8 @@ alter table public.services replica identity full;
 alter table public.projects replica identity full;
 alter table public.links_buttons replica identity full;
 alter table public.contact_info replica identity full;
+alter table public.audit_logs replica identity full;
+alter table public.content_backups replica identity full;
 
 do $$
 declare
@@ -329,15 +444,17 @@ declare
     'audit_logs', 'content_backups'
   ];
 begin
-  foreach tbl in array tbls loop
-    if not exists (
-      select 1
-      from pg_publication_tables
-      where pubname = 'supabase_realtime'
-        and schemaname = 'public'
-        and tablename = tbl
-    ) then
-      execute format('alter publication supabase_realtime add table public.%I', tbl);
-    end if;
-  end loop;
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    foreach tbl in array tbls loop
+      if not exists (
+        select 1
+        from pg_publication_tables
+        where pubname = 'supabase_realtime'
+          and schemaname = 'public'
+          and tablename = tbl
+      ) then
+        execute format('alter publication supabase_realtime add table public.%I', tbl);
+      end if;
+    end loop;
+  end if;
 end $$;

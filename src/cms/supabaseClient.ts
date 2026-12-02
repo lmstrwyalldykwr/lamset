@@ -188,6 +188,7 @@ export async function diagnoseSupabaseConnection(): Promise<SupabaseDiagnosticRe
     'projects',
     'links_buttons',
     'contact_info',
+    'admins_roles',
     'audit_logs',
     'content_backups',
   ];
