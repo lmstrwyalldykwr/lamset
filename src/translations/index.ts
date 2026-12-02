@@ -411,4 +411,4 @@ export const TRANSLATIONS = {
       floatingWhatsapp: 'Chat with Us on WhatsApp',
     },
   },
-} as const;
+};

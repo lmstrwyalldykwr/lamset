@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
+import { useCmsState } from './cms/cmsState';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
 import { Lightbox } from './components/Lightbox';
 import { IMAGES, Language } from './data/company';
 import { PROJECTS_DATA } from './data/projects';
 import { AboutPage } from './pages/AboutPage';
+import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { ContactPage } from './pages/ContactPage';
 import { HomePage } from './pages/HomePage';
 import { ProjectDetailsPage } from './pages/ProjectDetailsPage';
@@ -15,6 +17,9 @@ import { getRouteSeoMeta } from './utils/logic';
 const LANG_STORAGE_KEY = 'lamsat_roya_lang';
 
 export default function App() {
+  // Subscribe to real-time CMS updates so any edit in /admin reflects immediately across the live website
+  const { snapshot: cmsSnapshot } = useCmsState();
+
   const [lang, setLang] = useState<Language>(() => {
     try {
       const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
@@ -48,10 +53,15 @@ export default function App() {
       img.decoding = 'async';
       img.src = src;
     });
-  }, []);
+  }, [cmsSnapshot.version]);
 
   // Sync HTML dir/lang attributes and localStorage when language changes
   useEffect(() => {
+    if (currentPath === '/admin' || currentPath.startsWith('/admin/')) {
+      document.documentElement.lang = 'ar';
+      document.documentElement.dir = 'rtl';
+      return;
+    }
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
     try {
@@ -59,7 +69,7 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [lang]);
+  }, [lang, currentPath]);
 
   // Listen to browser back/forward navigation
   useEffect(() => {
@@ -72,6 +82,11 @@ export default function App() {
 
   // Update SEO document title, meta description, and canonical link on route or language change
   useEffect(() => {
+    if (currentPath === '/admin' || currentPath.startsWith('/admin/')) {
+      document.title = 'Admin Dashboard';
+      return;
+    }
+
     const projectMatch = currentPath.startsWith('/projects/')
       ? PROJECTS_DATA.find((p) => `/projects/${p.id}` === currentPath)
       : undefined;
@@ -102,7 +117,7 @@ export default function App() {
         `${window.location.origin}${currentPath === '/' ? '/' : currentPath}`
       );
     }
-  }, [currentPath, lang]);
+  }, [currentPath, lang, cmsSnapshot.version]);
 
   const handleNavigate = (target: string) => {
     const [pathPart, hashPart] = target.split('#');
@@ -140,6 +155,11 @@ export default function App() {
   const handleCloseLightbox = () => {
     setLightboxState((prev) => ({ ...prev, isOpen: false }));
   };
+
+  // Independent Admin Dashboard Route (/admin)
+  if (currentPath === '/admin' || currentPath.startsWith('/admin/')) {
+    return <AdminDashboardPage onNavigate={handleNavigate} />;
+  }
 
   const renderPage = () => {
     if (currentPath.startsWith('/projects/')) {

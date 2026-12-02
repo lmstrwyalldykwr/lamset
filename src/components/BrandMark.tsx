@@ -26,7 +26,7 @@ export const BrandMark: React.FC<BrandMarkProps> = ({
       aria-label={lang === 'ar' ? COMPANY_INFO.nameAr : COMPANY_INFO.nameEn}
     >
       <img
-        src="/logo.png"
+        src={COMPANY_INFO.logoUrl}
         alt={lang === 'ar' ? COMPANY_INFO.nameAr : COMPANY_INFO.nameEn}
         width={isHeader ? 56 : 44}
         height={isHeader ? 56 : 44}
@@ -45,7 +45,7 @@ export const BrandMark: React.FC<BrandMarkProps> = ({
             : 'text-base sm:text-lg text-[#F5F1E8]'
         } group-hover:text-[#DCC18A]`}
       >
-        {lang === 'ar' ? 'مؤسسة لمسة رؤيا للديكور' : 'Lamsat Roya Decoration'}
+        {lang === 'ar' ? COMPANY_INFO.brandWordmarkAr : COMPANY_INFO.brandWordmarkEn}
       </span>
     </a>
   );

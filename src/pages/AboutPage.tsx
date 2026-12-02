@@ -14,9 +14,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ lang, onNavigate }) => {
   const homeWhyT = TRANSLATIONS[lang].homeWhyUs;
 
   const whatsappHref = buildWhatsAppUrl(
-    lang === 'ar'
-      ? 'السلام عليكم، أرغب في الاستفسار عن خدمات مؤسسة لمسة رؤيا للديكور بالمدينة المنورة.'
-      : 'Hello Lamsat Roya Decoration Establishment, I would like to inquire about your interior design and decoration services.'
+    COMPANY_INFO.linksAndButtons.whatsappMessages.about[lang]
   );
 
   return (
@@ -34,11 +32,15 @@ export const AboutPage: React.FC<AboutPageProps> = ({ lang, onNavigate }) => {
             <span>{COMPANY_INFO.fullAddress[lang]}</span>
             <span aria-hidden="true">·</span>
             <span className="text-[#DCC18A] font-semibold">
-              {lang === 'ar' ? 'خبرة 15 عامًا' : '15 Years Experience'}
+              {lang === 'ar'
+                ? `خبرة ${COMPANY_INFO.experienceYears} عامًا`
+                : `${COMPANY_INFO.experienceYears} Years Experience`}
             </span>
             <span aria-hidden="true">·</span>
             <span className="text-[#DCC18A] font-semibold">
-              {lang === 'ar' ? 'ضمان 15 سنة' : '15-Year Warranty'}
+              {lang === 'ar'
+                ? `ضمان ${COMPANY_INFO.warrantyYears} سنة`
+                : `${COMPANY_INFO.warrantyYears}-Year Warranty`}
             </span>
           </div>
         </div>
@@ -66,7 +68,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ lang, onNavigate }) => {
             <div className="grid grid-cols-2 gap-4 pt-4">
               <div className="p-5 rounded-xl bg-[#F5F1E8] border border-[#B8A98C]/30">
                 <span className="block text-3xl font-bold text-[#071A35] tabular-nums">
-                  15+
+                  {COMPANY_INFO.experienceYears}+
                 </span>
                 <span className="text-xs sm:text-sm font-medium text-[#292B30]/80">
                   {lang === 'ar' ? 'عامًا من الخبرة العملية' : 'Years of Field Experience'}
@@ -74,7 +76,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ lang, onNavigate }) => {
               </div>
               <div className="p-5 rounded-xl bg-[#071A35] text-[#F5F1E8] border border-[#C9A45C]/40">
                 <span className="block text-3xl font-bold text-[#DCC18A] tabular-nums">
-                  15
+                  {COMPANY_INFO.warrantyYears}
                 </span>
                 <span className="text-xs sm:text-sm font-medium text-[#F5F1E8]/85">
                   {lang === 'ar' ? 'سنة ضمان على الجودة' : 'Years Quality Warranty'}

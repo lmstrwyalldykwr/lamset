@@ -44,13 +44,18 @@ export const IMAGES = {
   masterRoom5: '/images/master_room_5.webp?v=2',
   commercialBoutique: '/images/interior_commercial_boutique_1794440350349.webp',
   architecturalRenovation: '/images/interior_architectural_renovation_1794440349766.webp',
-} as const;
+};
 
 export const COMPANY_INFO = {
   nameAr: 'مؤسسة لمسة رؤيا للديكور',
   nameEn: 'Lamsat Roya Decoration Establishment',
   shortNameAr: 'لمسة رؤيا للديكور',
   shortNameEn: 'Lamsat Roya',
+  brandWordmarkAr: 'مؤسسة لمسة رؤيا للديكور',
+  brandWordmarkEn: 'Lamsat Roya Decoration',
+  logoUrl: '/logo.png',
+  faviconUrl: '/favicon.png',
+  defaultLanguage: 'ar' as Language,
   cityAr: 'المدينة المنورة',
   cityEn: 'Madinah',
   districtAr: 'حي الدفاع',
@@ -72,6 +77,84 @@ export const COMPANY_INFO = {
     snapchat: 'https://snapchat.com/t/zK2EY805',
     tiktok: 'https://www.tiktok.com/@s33j.s',
     googleMaps: 'https://maps.app.goo.gl/cZ1C9Liaefr6EAd36?g_st=ic',
+  },
+  googleMapsEmbedUrl: 'https://www.google.com/maps?q=Al+Difaa+Madinah+Saudi+Arabia&output=embed',
+  seo: {
+    titleAr: 'مؤسسة لمسة رؤيا للديكور | تصميم داخلي وديكورات بالمدينة المنورة',
+    titleEn: 'Lamsat Roya Decoration Establishment | Luxury Interior Design in Madinah',
+    descriptionAr:
+      'مؤسسة لمسة رؤيا للديكور في المدينة المنورة (حي الدفاع). خبرة 15 عامًا وضمان 15 سنة في التصميم الداخلي، ديكورات المنازل، تجديد وترميم المباني، وتفصيل خزائن الملابس.',
+    descriptionEn:
+      'Lamsat Roya Decoration Establishment in Madinah. 15 years of expertise and a 15-year warranty in interior design, home decoration, renovation, and custom wardrobes.',
+    keywords:
+      'مؤسسة ديكور في المدينة المنورة, ديكورات منازل المدينة المنورة, تصميم داخلي المدينة المنورة, تجديد المنازل, تنفيذ ديكورات المحلات, تفصيل خزائن ملابس, تنفيذ الخزائن, شركات الديكور في المدينة المنورة, لمسة رؤيا للديكور',
+    ogImage: '/images/hero_luxury_majlis_1794440345651.webp',
+  },
+  heroStats: [
+    {
+      id: 'stat-1',
+      value: { ar: '15+', en: '15+' },
+      label: { ar: 'عامًا من الخبرة العملية', en: 'Years of Experience' },
+      isGoldValue: true,
+    },
+    {
+      id: 'stat-2',
+      value: { ar: '15', en: '15' },
+      label: { ar: 'سنة ضمان على التنفيذ', en: 'Years Quality Warranty' },
+      isGoldValue: true,
+    },
+    {
+      id: 'stat-3',
+      value: { ar: '9', en: '9' },
+      label: { ar: 'خدمات ديكور وخزائن متكاملة', en: 'Specialized Services' },
+      isGoldValue: true,
+    },
+    {
+      id: 'stat-4',
+      value: { ar: 'المدينة المنورة', en: 'Madinah' },
+      label: { ar: 'حي الدفاع · أفراد وشركات', en: 'Al-Difa’a · Residential & Commercial' },
+      isGoldValue: false,
+    },
+  ],
+  homeServiceTitleOverrides: {
+    'interior-design': {
+      ar: 'غرفة الماستر',
+      en: 'Master Room',
+    },
+  } as Record<string, BilingualText>,
+  linksAndButtons: {
+    heroPrimaryDestination: 'whatsapp',
+    heroSecondaryPath: '/projects',
+    homeBriefLinkPath: '/about',
+    homeServicesAllPath: '/services',
+    homePortfolioAllPath: '/projects',
+    aboutContactBtnPath: '/contact',
+    whatsappMessages: {
+      header: {
+        ar: 'السلام عليكم، أتواصل معكم من موقع مؤسسة لمسة رؤيا للديكور للاستفسار عن خدماتكم.',
+        en: 'Hello Lamsat Roya Decoration, I am reaching out from your website to inquire about your services.',
+      },
+      footer: {
+        ar: 'السلام عليكم، أرغب في التواصل مع مؤسسة لمسة رؤيا للديكور.',
+        en: 'Hello, I would like to connect with Lamsat Roya Decoration Establishment.',
+      },
+      hero: {
+        ar: 'السلام عليكم، أرغب في طلب عرض سعر لمشروع ديكور من مؤسسة لمسة رؤيا للديكور.',
+        en: 'Hello Lamsat Roya Decoration, I would like to request a quote for my project.',
+      },
+      homeCta: {
+        ar: 'السلام عليكم، لدي فكرة لمشروع ديكور وأرغب في مناقشتها مع فريق لمسة رؤيا.',
+        en: 'Hello, I have a project idea and would like to discuss it with the Lamsat Roya team.',
+      },
+      testimonials: {
+        ar: 'السلام عليكم، أنا أحد عملاء مؤسسة لمسة رؤيا للديكور وأود مشاركة تقييمي وتجربتي معكم.',
+        en: 'Hello Lamsat Roya Decoration, I am a client and would like to share my verified project review.',
+      },
+      about: {
+        ar: 'السلام عليكم، أرغب في الاستفسار عن خدمات مؤسسة لمسة رؤيا للديكور بالمدينة المنورة.',
+        en: 'Hello Lamsat Roya Decoration Establishment, I would like to inquire about your interior design and decoration services.',
+      },
+    },
   },
   // Structured working hours — Monday is kept configurable with isVisible: false until confirmed
   workingHours: [

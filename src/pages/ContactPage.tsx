@@ -550,7 +550,7 @@ export const ContactPage: React.FC<ContactPageProps> = ({ lang }) => {
           <div className="w-full h-80 sm:h-96 rounded-xl overflow-hidden border border-[#B8A98C]/40 bg-[#F5F1E8]">
             <iframe
               title={t.mapTitle}
-              src="https://www.google.com/maps?q=Al+Difaa+Madinah+Saudi+Arabia&output=embed"
+              src={COMPANY_INFO.googleMapsEmbedUrl}
               width="100%"
               height="100%"
               loading="lazy"

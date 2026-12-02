@@ -159,3 +159,28 @@ test('getVisibleWorkingDays omits Monday until confirmed and keeps 6 visible day
   const friday = visibleDays.find((d) => d.id === 'friday');
   assert.equal(friday?.isClosed, true);
 });
+
+test('CMS snapshot engine builds and applies live content mutations without losing defaults', async () => {
+  const { buildSnapshotFromLiveModules, applySnapshotToLiveModules } = await import(
+    '../cms/cmsState'
+  );
+  const { COMPANY_INFO } = await import('../data/company');
+
+  const initialSnap = buildSnapshotFromLiveModules();
+  assert.equal(initialSnap.companyInfo.email, 'Ziadalsarori@gmail.com');
+  assert.equal(
+    initialSnap.companyInfo.homeServiceTitleOverrides['interior-design'].ar,
+    'غرفة الماستر'
+  );
+
+  // Mutate a clone and apply it to live modules
+  const modifiedSnap = JSON.parse(JSON.stringify(initialSnap));
+  modifiedSnap.companyInfo.experienceYears = 20;
+  applySnapshotToLiveModules(modifiedSnap);
+  assert.equal(COMPANY_INFO.experienceYears, 20);
+
+  // Restore original snapshot
+  applySnapshotToLiveModules(initialSnap);
+  assert.equal(COMPANY_INFO.experienceYears, 15);
+});
+

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Globe, Menu, MessageCircle, X } from 'lucide-react';
-import { Language } from '../data/company';
+import { COMPANY_INFO, Language } from '../data/company';
 import { TRANSLATIONS } from '../translations';
 import { buildWhatsAppUrl } from '../utils/logic';
 import { BrandMark } from './BrandMark';
@@ -48,9 +48,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const whatsappHref = buildWhatsAppUrl(
-    lang === 'ar'
-      ? 'السلام عليكم، أتواصل معكم من موقع مؤسسة لمسة رؤيا للديكور للاستفسار عن خدماتكم.'
-      : 'Hello Lamsat Roya Decoration, I am reaching out from your website to inquire about your services.'
+    COMPANY_INFO.linksAndButtons.whatsappMessages.header[lang]
   );
 
   return (

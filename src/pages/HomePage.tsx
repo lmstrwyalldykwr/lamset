@@ -28,15 +28,11 @@ export const HomePage: React.FC<HomePageProps> = ({
   };
 
   const heroWhatsappHref = buildWhatsAppUrl(
-    lang === 'ar'
-      ? 'السلام عليكم، أرغب في طلب عرض سعر لمشروع ديكور من مؤسسة لمسة رؤيا للديكور.'
-      : 'Hello Lamsat Roya Decoration, I would like to request a quote for my project.'
+    COMPANY_INFO.linksAndButtons.whatsappMessages.hero[lang]
   );
 
   const ctaWhatsappHref = buildWhatsAppUrl(
-    lang === 'ar'
-      ? 'السلام عليكم، لدي فكرة لمشروع ديكور وأرغب في مناقشتها مع فريق لمسة رؤيا.'
-      : 'Hello, I have a project idea and would like to discuss it with the Lamsat Roya team.'
+    COMPANY_INFO.linksAndButtons.whatsappMessages.homeCta[lang]
   );
 
   return (
@@ -93,8 +89,8 @@ export const HomePage: React.FC<HomePageProps> = ({
               </a>
 
               <a
-                href="/projects"
-                onClick={(e) => handleLink(e, '/projects')}
+                href={COMPANY_INFO.linksAndButtons.heroSecondaryPath}
+                onClick={(e) => handleLink(e, COMPANY_INFO.linksAndButtons.heroSecondaryPath)}
                 className="inline-flex items-center gap-2.5 px-6 py-3.5 rounded-lg bg-[#0B1D38]/85 border border-[#C9A45C]/45 text-[#F5F1E8] text-sm sm:text-base font-semibold hover:border-[#C9A45C] hover:text-[#DCC18A] transition-colors whitespace-nowrap shrink-0"
               >
                 <span>{t.hero.exploreWorks}</span>
@@ -105,38 +101,20 @@ export const HomePage: React.FC<HomePageProps> = ({
 
           {/* Architectural Bottom Credentials Strip */}
           <div className="relative z-10 mt-14 pt-8 border-t border-[#C9A45C]/25 grid grid-cols-2 md:grid-cols-4 gap-6 text-xs sm:text-sm text-[#F5F1E8]/90">
-            <div>
-              <span className="block text-xl sm:text-2xl font-bold text-[#DCC18A] tabular-nums">
-                15+
-              </span>
-              <span className="text-[#B8A98C]">
-                {lang === 'ar' ? 'عامًا من الخبرة العملية' : 'Years of Experience'}
-              </span>
-            </div>
-            <div>
-              <span className="block text-xl sm:text-2xl font-bold text-[#DCC18A] tabular-nums">
-                15
-              </span>
-              <span className="text-[#B8A98C]">
-                {lang === 'ar' ? 'سنة ضمان على التنفيذ' : 'Years Quality Warranty'}
-              </span>
-            </div>
-            <div>
-              <span className="block text-xl sm:text-2xl font-bold text-[#DCC18A] tabular-nums">
-                9
-              </span>
-              <span className="text-[#B8A98C]">
-                {lang === 'ar' ? 'خدمات ديكور وخزائن متكاملة' : 'Specialized Services'}
-              </span>
-            </div>
-            <div>
-              <span className="block text-base sm:text-lg font-bold text-[#FFFFFF]">
-                {lang === 'ar' ? 'المدينة المنورة' : 'Madinah'}
-              </span>
-              <span className="text-[#B8A98C]">
-                {lang === 'ar' ? 'حي الدفاع · أفراد وشركات' : 'Al-Difa’a · Residential & Commercial'}
-              </span>
-            </div>
+            {COMPANY_INFO.heroStats.map((stat) => (
+              <div key={stat.id}>
+                <span
+                  className={
+                    stat.isGoldValue
+                      ? 'block text-xl sm:text-2xl font-bold text-[#DCC18A] tabular-nums'
+                      : 'block text-base sm:text-lg font-bold text-[#FFFFFF]'
+                  }
+                >
+                  {stat.value[lang]}
+                </span>
+                <span className="text-[#B8A98C]">{stat.label[lang]}</span>
+              </div>
+            ))}
           </div>
         </div>
       </section>
@@ -222,11 +200,10 @@ export const HomePage: React.FC<HomePageProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-7">
             {SERVICES_DATA.map((service) => {
+              const overrideTitle = COMPANY_INFO.homeServiceTitleOverrides[service.id]?.[lang];
               const displayTitle =
-                service.id === 'interior-design'
-                  ? lang === 'ar'
-                    ? 'غرفة الماستر'
-                    : 'Master Room'
+                overrideTitle && overrideTitle.trim().length > 0
+                  ? overrideTitle
                   : service.title[lang];
 
               return (

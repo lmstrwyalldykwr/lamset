@@ -26,9 +26,7 @@ export const Footer: React.FC<FooterProps> = ({ lang, onNavigate }) => {
   };
 
   const whatsappHref = buildWhatsAppUrl(
-    lang === 'ar'
-      ? 'السلام عليكم، أرغب في التواصل مع مؤسسة لمسة رؤيا للديكور.'
-      : 'Hello, I would like to connect with Lamsat Roya Decoration Establishment.'
+    COMPANY_INFO.linksAndButtons.whatsappMessages.footer[lang]
   );
 
   return (
