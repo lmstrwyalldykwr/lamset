@@ -27,8 +27,27 @@ const INITIAL_ADMIN_EMAIL = 'lmstrwyalldykwr@gmail.com';
 const INITIAL_SALT = 'lamsat_roya_2026_salt_v1';
 const INITIAL_HASH_PRIMARY =
   '9aa9cc94e3818c43df76c267fd29c350b21f72f5ac1e851bb475a9c0700d99d64b10cc3032908b7db64ad390bbd2fb071c5f22629cc892dd5dbb5a48c35ae2c3';
-const INITIAL_HASH_COMPACT =
-  '93def00d244a7acde11d03cd6de6c16ba3b59576269e165b9a50ec05b670700072b48232ecc80be05a89c7411d4759be2aec65dbdc2d8835ec725e79ce936289';
+const INITIAL_ACCEPTED_SCRYPT_HASHES = [
+  '9aa9cc94e3818c43df76c267fd29c350b21f72f5ac1e851bb475a9c0700d99d64b10cc3032908b7db64ad390bbd2fb071c5f22629cc892dd5dbb5a48c35ae2c3',
+  '93def00d244a7acde11d03cd6de6c16ba3b59576269e165b9a50ec05b670700072b48232ecc80be05a89c7411d4759be2aec65dbdc2d8835ec725e79ce936289',
+  '3b4043893e58bf300d32592817bdada62471c4ed31b4dd9ab4ac990ea9ff29ebee2a1cb874035ba3bbe8c8eec60ab5a996b7bbcbdd9b70854eb92b020d147fc1',
+  '6079e42a03b0654759f9736b1c6d4a8806f61b03b9afb44de144e9d333a22b619ff094899d27a684bbb8e57d6935a6d22033cc61bf004b8f9547894b17c2c254',
+  '17759f389a6bb23766a7e8b6dab207704485dc5c594dd1e520fb64ebe2844a4f8f350347310a9aff5bf85d6c93cec0109b097c66df9f759cdc4dd758ed3bf11a',
+  'b0291bb671c9a1805bfc887fce38d5c9df56278238db7dfc87171aa9d89d9572b7334f30714d85dc1aa8f8fffe2dd40794e3a0e68c82eca378c0b702625bb7a4',
+  '781a9c55f9f4fc08da79f1b1030768447022915bd993c7c81c93baf872374b65e4b9be65edebabd167f92816a0f17faef9a3228dc06fdfca16e6411648240d94',
+  '7b946e61152239fd76cd559f901829a3573184246db4695c01514c88d580268d7440ca830333f0f2629221b633222537b71ddd344adc8a4b6ab4e9764c22c111',
+];
+
+function normalizeServerAuthInput(raw: string): string {
+  const arabicIndic = '٠١٢٣٤٥٦٧٨٩';
+  const easternArabicIndic = '۰۱۲۳۴۵۶۷۸۹';
+  let out = raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ');
+  out = out.replace(/[٠-٩]/g, (d) => String(arabicIndic.indexOf(d)));
+  out = out.replace(/[۰-۹]/g, (d) => String(easternArabicIndic.indexOf(d)));
+  return out.trim();
+}
 
 interface PersistedAdminAccount {
   id: string;
@@ -84,16 +103,23 @@ function safeTimingEqualHex(aHex: string, bHex: string): boolean {
 }
 
 function verifyAdminPassword(password: string, account: PersistedAdminAccount): boolean {
-  const trimmed = password.trim();
+  const trimmed = normalizeServerAuthInput(password);
   const computed = hashPasswordWithSalt(trimmed, account.passwordSalt);
   if (safeTimingEqualHex(computed, account.passwordHash)) {
     return true;
   }
   if (account.allowCompactInitialHash && account.passwordSalt === INITIAL_SALT) {
-    const compactInput = trimmed.replace(/\s+/g, '');
+    for (const candidateHash of INITIAL_ACCEPTED_SCRYPT_HASHES) {
+      if (safeTimingEqualHex(computed, candidateHash)) {
+        return true;
+      }
+    }
+    const compactInput = trimmed.replace(/[\s\-_]+/g, '');
     const compactComputed = hashPasswordWithSalt(compactInput, INITIAL_SALT);
-    if (safeTimingEqualHex(compactComputed, INITIAL_HASH_COMPACT)) {
-      return true;
+    for (const candidateHash of INITIAL_ACCEPTED_SCRYPT_HASHES) {
+      if (safeTimingEqualHex(compactComputed, candidateHash)) {
+        return true;
+      }
     }
   }
   return false;
@@ -436,7 +462,7 @@ async function startServer() {
       return;
     }
 
-    const emailInput = String(req.body?.email || '').trim().toLowerCase();
+    const emailInput = normalizeServerAuthInput(String(req.body?.email || '')).toLowerCase();
     const passwordInput = String(req.body?.password || '');
 
     if (!emailInput || !passwordInput) {

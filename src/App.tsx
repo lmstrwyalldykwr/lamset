@@ -29,8 +29,24 @@ export default function App() {
     }
   });
 
+  const resolveBrowserPath = () => {
+    const rawPath = (window.location.pathname || '/').replace(/\.html$/i, '');
+    const normalized =
+      rawPath.length > 1 && rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+    if (
+      normalized === '/admin' ||
+      normalized.startsWith('/admin/') ||
+      window.location.hash === '#/admin' ||
+      window.location.hash === '#admin' ||
+      new URLSearchParams(window.location.search).get('admin') === '1'
+    ) {
+      return '/admin';
+    }
+    return normalized || '/';
+  };
+
   const [currentPath, setCurrentPath] = useState<string>(() => {
-    return window.location.pathname || '/';
+    return resolveBrowserPath();
   });
 
   const [lightboxState, setLightboxState] = useState<{
@@ -71,13 +87,17 @@ export default function App() {
     }
   }, [lang, currentPath]);
 
-  // Listen to browser back/forward navigation
+  // Listen to browser back/forward and hash navigation
   useEffect(() => {
-    const onPopState = () => {
-      setCurrentPath(window.location.pathname || '/');
+    const onLocationChange = () => {
+      setCurrentPath(resolveBrowserPath());
     };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    window.addEventListener('popstate', onLocationChange);
+    window.addEventListener('hashchange', onLocationChange);
+    return () => {
+      window.removeEventListener('popstate', onLocationChange);
+      window.removeEventListener('hashchange', onLocationChange);
+    };
   }, []);
 
   // Update SEO document title, meta description, and canonical link on route or language change
