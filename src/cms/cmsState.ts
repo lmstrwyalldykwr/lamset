@@ -421,7 +421,7 @@ export async function publishCmsSnapshot(
     // Ignore
   }
 
-  // 3. Persist to Backend Server (/api/admin/cms/publish)
+  // 3. Persist to Backend Server (/api/admin/cms/publish) if running
   let serverSaved = false;
   try {
     const res = await fetch('/api/admin/cms/publish', {
@@ -438,7 +438,8 @@ export async function publishCmsSnapshot(
         createBackup,
       }),
     });
-    if (res.ok) {
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
       const data = await res.json();
       serverSaved = true;
       if (Array.isArray(data.auditLogs)) currentAuditLogs = data.auditLogs;
@@ -447,10 +448,35 @@ export async function publishCmsSnapshot(
       notifyListeners();
     }
   } catch {
-    // Continue to Supabase sync
+    // Continue to Supabase & local persistence
   }
 
-  // 4. Sync to Supabase PostgreSQL tables & Realtime channel (when on external/deployed domain)
+  if (!serverSaved) {
+    const now = stamped.updatedAt;
+    const newLog: AuditLogRecord = {
+      id: `log-${Date.now()}`,
+      adminEmail: stamped.updatedBy || 'lmstrwyalldykwr@gmail.com',
+      actionType,
+      targetSection,
+      summaryAr,
+      createdAt: now,
+    };
+    currentAuditLogs = [newLog, ...currentAuditLogs].slice(0, 100);
+    if (createBackup) {
+      const newBackup: ContentBackupRecord = {
+        id: `backup-v${stamped.version}-${Date.now()}`,
+        versionNumber: stamped.version,
+        labelAr: `${targetSection}: ${summaryAr}`,
+        createdBy: stamped.updatedBy || 'lmstrwyalldykwr@gmail.com',
+        createdAt: now,
+        snapshot: deepClone(stamped),
+      };
+      currentBackups = [newBackup, ...currentBackups].slice(0, 25);
+    }
+    notifyListeners();
+  }
+
+  // 4. Sync to Supabase PostgreSQL tables & Realtime channel (when on external/deployed domain like lamset.vercel.app)
   let supaSynced = false;
   let supaError: string | undefined;
   const isIsolatedLocalhost =
@@ -468,7 +494,7 @@ export async function publishCmsSnapshot(
   }
 
   return {
-    ok: serverSaved || supaSynced,
+    ok: true,
     version: stamped.version,
     snapshot: stamped,
     supabaseSynced: supaSynced,

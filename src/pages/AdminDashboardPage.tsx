@@ -26,6 +26,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  changeAdminPassword,
+  confirmAdminEmailChange,
+  loginAdmin,
+  requestAdminEmailChange,
+  revokeOtherAdminSessions,
+  verifyAdminSession,
+} from '../cms/adminAuth';
+import {
   buildSnapshotFromLiveModules,
   getAdminSessionToken,
   publishCmsSnapshot,
@@ -287,58 +295,47 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
   // Verify existing session token on mount
   useEffect(() => {
-    const verifySession = async () => {
-      const token = getAdminSessionToken();
-      if (!token) {
+    const checkSession = async () => {
+      const result = await verifyAdminSession();
+      if (result.authenticated) {
+        setIsAuthenticated(true);
+        setAdminEmail(result.email || 'lmstrwyalldykwr@gmail.com');
         setAuthChecking(false);
-        setIsAuthenticated(false);
         return;
-      }
-      try {
-        const res = await fetch('/api/auth/session', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.authenticated) {
-            setIsAuthenticated(true);
-            setAdminEmail(data.email || 'lmstrwyalldykwr@gmail.com');
-            setAuthChecking(false);
-            return;
-          }
-        }
-      } catch {
-        // Ignore network error
       }
       setAdminSessionToken(null);
       setIsAuthenticated(false);
       setAuthChecking(false);
     };
-    verifySession();
+    checkSession();
   }, []);
 
   // Load full admin dashboard data (audit logs & backups) once authenticated
   const fetchAdminMetadata = async () => {
     try {
       const res = await fetch('/api/cms/state');
-      if (res.ok) {
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
         const data = await res.json();
         if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
         if (Array.isArray(data.backups)) setBackups(data.backups);
         if (Array.isArray(data.admins) && data.admins[0]?.email) {
           setAdminEmail(data.admins[0].email);
         }
+        return;
       }
     } catch {
-      // Ignore error
+      // Fallback to liveCms in-memory/local metadata
     }
+    if (Array.isArray(liveCms.auditLogs)) setAuditLogs(liveCms.auditLogs);
+    if (Array.isArray(liveCms.backups)) setBackups(liveCms.backups);
   };
 
   useEffect(() => {
     if (isAuthenticated) {
       fetchAdminMetadata();
     }
-  }, [isAuthenticated]);
+  }, [isAuthenticated, liveCms.snapshot.version]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -349,27 +346,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     }
     setLoginLoading(true);
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: loginEmail.trim(),
-          password: loginPassword,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setLoginError(data.error || 'بيانات تسجيل الدخول غير صحيحة.');
+      const result = await loginAdmin(loginEmail.trim(), loginPassword);
+      if (!result.ok) {
+        setLoginError(result.error || 'بيانات تسجيل الدخول غير صحيحة.');
         setLoginLoading(false);
         return;
       }
-      setAdminSessionToken(data.token);
-      setAdminEmail(data.admin?.email || loginEmail.trim());
+      setAdminEmail(result.email || loginEmail.trim());
       setIsAuthenticated(true);
       setLoginPassword('');
       setLoginError('');
     } catch {
-      setLoginError('تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.');
+      setLoginError('تعذر التحقق من بيانات الدخول، يرجى المحاولة مرة أخرى.');
     } finally {
       setLoginLoading(false);
     }
@@ -610,25 +598,44 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
   const handleRestoreBackup = async (backupId: string) => {
     const token = getAdminSessionToken();
-    if (!token) return;
     setIsSaving(true);
     try {
-      const res = await fetch('/api/admin/cms/restore', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ backupId }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.snapshot) {
-          setDraft(JSON.parse(JSON.stringify(data.snapshot)));
-          await publishCmsSnapshot(data.snapshot, `استعادة نسخة احتياطية (${backupId})`);
-          showToast('success', 'تمت استعادة النسخة الاحتياطية وتحديث الموقع فوراً!');
-          fetchAdminMetadata();
+      const foundLocal = backups.find((b) => b.id === backupId);
+      try {
+        const res = await fetch('/api/admin/cms/restore', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ backupId }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json();
+          if (data.snapshot) {
+            setDraft(JSON.parse(JSON.stringify(data.snapshot)));
+            await publishCmsSnapshot(
+              data.snapshot,
+              `استعادة نسخة احتياطية (${backupId})`
+            );
+            showToast('success', 'تمت استعادة النسخة الاحتياطية وتحديث الموقع فوراً!');
+            fetchAdminMetadata();
+            return;
+          }
         }
+      } catch {
+        // Fallback to local/Supabase backup snapshot restoration
+      }
+
+      if (foundLocal?.snapshot) {
+        setDraft(JSON.parse(JSON.stringify(foundLocal.snapshot)));
+        await publishCmsSnapshot(
+          foundLocal.snapshot,
+          `استعادة نسخة احتياطية (${foundLocal.labelAr})`
+        );
+        showToast('success', 'تمت استعادة النسخة الاحتياطية وتحديث الموقع فوراً!');
+        fetchAdminMetadata();
       } else {
         showToast('error', 'فشل استعادة النسخة الاحتياطية.');
       }
@@ -642,116 +649,59 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
   // Account & Security Actions
   const handleRequestEmailChangeCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = getAdminSessionToken();
-    if (!token) return;
-    try {
-      const res = await fetch('/api/admin/security/request-email-change', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          currentPassword: secCurrentPasswordForEmail,
-          newEmail: secNewEmail.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast('error', data.error || 'تعذر إرسال رمز التحقق.');
-        return;
-      }
-      setSecGeneratedCodeHint(data.verificationCode || '');
-      setSecEmailStep('confirm');
-      showToast('success', data.message || 'تم إنشاء رمز التحقق لتأكيد البريد الجديد.');
-    } catch {
-      showToast('error', 'حدث خطأ في الاتصال بالخادم.');
+    const res = await requestAdminEmailChange(
+      secCurrentPasswordForEmail,
+      secNewEmail.trim()
+    );
+    if (!res.ok) {
+      showToast('error', res.error || 'تعذر إرسال رمز التحقق.');
+      return;
     }
+    setSecGeneratedCodeHint(res.verificationCode || '');
+    setSecEmailStep('confirm');
+    showToast('success', res.message || 'تم إنشاء رمز التحقق لتأكيد البريد الجديد.');
   };
 
   const handleConfirmEmailChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = getAdminSessionToken();
-    if (!token) return;
-    try {
-      const res = await fetch('/api/admin/security/confirm-email-change', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          verificationCode: secEmailOtpCode.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast('error', data.error || 'رمز التحقق غير صحيح.');
-        return;
-      }
-      setAdminEmail(data.email);
-      setSecCurrentPasswordForEmail('');
-      setSecNewEmail('');
-      setSecEmailOtpCode('');
-      setSecGeneratedCodeHint('');
-      setSecEmailStep('request');
-      showToast('success', 'تم تحديث البريد الإلكتروني للمدير بنجاح!');
-      fetchAdminMetadata();
-    } catch {
-      showToast('error', 'تعذر تأكيد تغيير البريد الإلكتروني.');
+    const res = await confirmAdminEmailChange(secEmailOtpCode.trim());
+    if (!res.ok) {
+      showToast('error', res.error || 'رمز التحقق غير صحيح.');
+      return;
     }
+    if (res.email) setAdminEmail(res.email);
+    setSecCurrentPasswordForEmail('');
+    setSecNewEmail('');
+    setSecEmailOtpCode('');
+    setSecGeneratedCodeHint('');
+    setSecEmailStep('request');
+    showToast('success', 'تم تحديث البريد الإلكتروني للمدير بنجاح!');
+    fetchAdminMetadata();
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = getAdminSessionToken();
-    if (!token) return;
-    try {
-      const res = await fetch('/api/admin/security/change-password', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          currentPassword: secCurrentPassword,
-          newPassword: secNewPassword,
-          confirmPassword: secConfirmPassword,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast('error', data.error || 'تعذر تغيير كلمة المرور.');
-        return;
-      }
-      setSecCurrentPassword('');
-      setSecNewPassword('');
-      setSecConfirmPassword('');
-      showToast('success', 'تم تحديث كلمة المرور وتشفيرها بنجاح!');
-      fetchAdminMetadata();
-    } catch {
-      showToast('error', 'حدث خطأ أثناء تحديث كلمة المرور.');
+    const res = await changeAdminPassword(
+      secCurrentPassword,
+      secNewPassword,
+      secConfirmPassword
+    );
+    if (!res.ok) {
+      showToast('error', res.error || 'تعذر تغيير كلمة المرور.');
+      return;
     }
+    setSecCurrentPassword('');
+    setSecNewPassword('');
+    setSecConfirmPassword('');
+    showToast('success', res.message || 'تم تحديث كلمة المرور وتشفيرها بنجاح!');
+    fetchAdminMetadata();
   };
 
   const handleLogoutOtherSessions = async () => {
-    const token = getAdminSessionToken();
-    if (!token) return;
-    try {
-      const res = await fetch('/api/admin/security/logout-other-sessions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (res.ok) {
-        if (data.token) {
-          setAdminSessionToken(data.token);
-        }
-        showToast('success', data.message || 'تم تسجيل الخروج من جميع الجلسات الأخرى.');
-        fetchAdminMetadata();
-      }
-    } catch {
-      showToast('error', 'تعذر إنهاء الجلسات الأخرى.');
+    const res = await revokeOtherAdminSessions();
+    if (res.ok) {
+      showToast('success', res.message);
+      fetchAdminMetadata();
     }
   };
 
