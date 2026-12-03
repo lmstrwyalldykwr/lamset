@@ -10,7 +10,7 @@ import {
 // (Can be overridden at build time via VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY)
 export const SUPABASE_URL =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) ||
-  'https://njrbsrehkpykdvvootev.supabase.co';
+  'https://njrbsrehkpykdvvootew.supabase.co';
 
 export const SUPABASE_PUBLISHABLE_KEY =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY) ||
@@ -157,26 +157,6 @@ export async function diagnoseSupabaseConnection(): Promise<SupabaseDiagnosticRe
     errorDetail: '',
   };
 
-  try {
-    const healthRes = await fetch(`${SUPABASE_URL}/rest/v1/`, {
-      headers: {
-        apikey: SUPABASE_PUBLISHABLE_KEY,
-        Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
-      },
-      cache: 'no-store',
-    });
-    if (!healthRes.ok && healthRes.status >= 500) {
-      baseResult.errorDetail = `خادم Supabase أعاد خطأ رقم ${healthRes.status}.`;
-      return baseResult;
-    }
-    baseResult.reachable = true;
-  } catch (err: any) {
-    baseResult.dnsOrNetworkError = true;
-    baseResult.errorDetail =
-      `تعذر الاتصال بعنوان Supabase (${SUPABASE_URL}) — تأكد من أن المشروع نشط وغير متوقف أو محذوف في لوحة Supabase (خطأ شبكة/DNS: ${err?.message || 'ERR_NAME_NOT_RESOLVED'}).`;
-    return baseResult;
-  }
-
   const supabase = getSupabaseClient();
   const requiredTables = [
     'site_settings',
@@ -193,43 +173,66 @@ export async function diagnoseSupabaseConnection(): Promise<SupabaseDiagnosticRe
     'content_backups',
   ];
 
-  const missing: string[] = [];
-  for (const tbl of requiredTables) {
-    const { error } = await supabase.from(tbl).select('*', { count: 'exact', head: true });
-    if (error) {
-      missing.push(tbl);
-    }
-  }
-  baseResult.missingTables = missing;
-  baseResult.tablesReady = missing.length === 0;
-
-  // Check if site_settings has published global row
-  if (!missing.includes('site_settings')) {
-    const { data } = await supabase
-      .from('site_settings')
-      .select('id, raw_json')
-      .eq('id', 'global')
-      .maybeSingle();
-    baseResult.hasPublishedRow = Boolean(data && data.raw_json && data.raw_json.companyInfo);
-  }
-
-  // Check site-media bucket accessibility
   try {
-    const { error: listErr } = await supabase.storage
-      .from(SUPABASE_MEDIA_BUCKET)
-      .list('', { limit: 1 });
-    baseResult.storageReady = !listErr;
-  } catch {
-    baseResult.storageReady = false;
-  }
+    const [siteRowRes, tableChecks, bucketListRes] = await Promise.all([
+      supabase
+        .from('site_settings')
+        .select('id, raw_json')
+        .eq('id', 'global')
+        .maybeSingle(),
+      Promise.all(
+        requiredTables.map(async (tbl) => {
+          const { error } = await supabase
+            .from(tbl)
+            .select('*', { count: 'exact', head: true });
+          return { tbl, error };
+        })
+      ),
+      supabase.storage
+        .from(SUPABASE_MEDIA_BUCKET)
+        .list('', { limit: 1 })
+        .catch(() => ({ error: new Error('storage error') })),
+    ]);
 
-  if (!baseResult.tablesReady) {
-    baseResult.errorDetail = `بعض الجداول غير موجودة أو محجوبة بسياسات RLS (${missing.join(', ')}). قم بتشغيل ملف SQL داخل Supabase SQL Editor.`;
-  } else if (!baseResult.storageReady) {
-    baseResult.errorDetail = `حاوية الصور (${SUPABASE_MEDIA_BUCKET}) غير مهيأة أو محجوبة بصلاحيات RLS.`;
-  }
+    const firstNetworkErr = tableChecks.find(
+      (c) =>
+        c.error &&
+        /Failed to fetch|NetworkError|ERR_NAME_NOT_RESOLVED|fetch failed/i.test(
+          c.error.message || ''
+        )
+    );
+    if (firstNetworkErr) {
+      baseResult.dnsOrNetworkError = true;
+      baseResult.errorDetail = `تعذر الاتصال بعنوان Supabase (${SUPABASE_URL}) — تأكد من أن المشروع نشط وغير متوقف (خطأ شبكة: ${firstNetworkErr.error?.message || 'NetworkError'}).`;
+      return baseResult;
+    }
 
-  return baseResult;
+    baseResult.reachable = true;
+
+    const missing = tableChecks.filter((c) => Boolean(c.error)).map((c) => c.tbl);
+    baseResult.missingTables = missing;
+    baseResult.tablesReady = missing.length === 0;
+
+    if (!missing.includes('site_settings') && siteRowRes?.data) {
+      baseResult.hasPublishedRow = Boolean(
+        siteRowRes.data.raw_json && siteRowRes.data.raw_json.companyInfo
+      );
+    }
+
+    baseResult.storageReady = !bucketListRes?.error;
+
+    if (!baseResult.tablesReady) {
+      baseResult.errorDetail = `بعض الجداول غير موجودة أو محجوبة بسياسات RLS (${missing.join(', ')}). قم بتشغيل ملف SQL داخل Supabase SQL Editor.`;
+    } else if (!baseResult.storageReady) {
+      baseResult.errorDetail = `حاوية الصور (${SUPABASE_MEDIA_BUCKET}) غير مهيأة أو محجوبة بصلاحيات RLS.`;
+    }
+
+    return baseResult;
+  } catch (err: any) {
+    baseResult.dnsOrNetworkError = true;
+    baseResult.errorDetail = `تعذر الاتصال بعنوان Supabase (${SUPABASE_URL}) — (${err?.message || 'ERR_NAME_NOT_RESOLVED'}).`;
+    return baseResult;
+  }
 }
 
 /**
@@ -645,18 +648,25 @@ export async function fetchSnapshotFromSupabase(
 ): Promise<CmsContentSnapshot | null> {
   try {
     const supabase = getSupabaseClient();
-    const { data, error } = await supabase
-      .from('site_settings')
-      .select('*')
-      .eq('id', 'global')
-      .maybeSingle();
+    const [siteRes, textsRes, mediaRes, contactRes] = await Promise.all([
+      supabase.from('site_settings').select('*').eq('id', 'global').maybeSingle(),
+      supabase.from('texts').select('key_path, value_ar, value_en, updated_at'),
+      supabase.from('media_assets').select('asset_key, url, updated_at'),
+      supabase.from('contact_info').select('*').eq('id', 'primary').maybeSingle(),
+    ]);
 
-    if (error) {
+    if (siteRes.error && textsRes.error && mediaRes.error && contactRes.error) {
       return null;
     }
 
+    const data = siteRes.data;
     let snapshot: CmsContentSnapshot | null = null;
-    if (data && data.raw_json && typeof data.raw_json.version === 'number' && data.raw_json.companyInfo) {
+    if (
+      data &&
+      data.raw_json &&
+      typeof data.raw_json.version === 'number' &&
+      data.raw_json.companyInfo
+    ) {
       snapshot = JSON.parse(JSON.stringify(data.raw_json)) as CmsContentSnapshot;
     } else if (baseline) {
       snapshot = JSON.parse(JSON.stringify(baseline)) as CmsContentSnapshot;
@@ -667,86 +677,91 @@ export async function fetchSnapshotFromSupabase(
     const baseTime = Date.parse(snapshot.updatedAt || '1970-01-01T00:00:00Z') || 0;
     let maxRowTime = baseTime;
 
-    // Overlay newer `texts` rows (e.g. if modified directly in Supabase Table Editor)
-    try {
-      const { data: textRows } = await supabase
-        .from('texts')
-        .select('key_path, value_ar, value_en, updated_at');
-      if (Array.isArray(textRows) && textRows.length > 0) {
-        for (const row of textRows) {
-          const t = Date.parse(row.updated_at || '') || 0;
-          if (!data?.raw_json || t > baseTime) {
-            if (typeof row.value_ar === 'string') {
-              applyDotPath(snapshot.translations.ar, row.key_path, row.value_ar);
-            }
-            if (typeof row.value_en === 'string') {
-              applyDotPath(snapshot.translations.en, row.key_path, row.value_en);
-            }
-            if (t > maxRowTime) maxRowTime = t;
-          }
+    // Overlay newer scalar `site_settings` fields if updated directly in Supabase Table Editor
+    if (data) {
+      const siteTime = Date.parse(data.updated_at || '') || 0;
+      if (siteTime > baseTime) {
+        if (data.name_ar) snapshot.companyInfo.nameAr = data.name_ar;
+        if (data.name_en) snapshot.companyInfo.nameEn = data.name_en;
+        if (data.short_name_ar) snapshot.companyInfo.shortNameAr = data.short_name_ar;
+        if (data.short_name_en) snapshot.companyInfo.shortNameEn = data.short_name_en;
+        if (data.logo_url) snapshot.companyInfo.logoUrl = data.logo_url;
+        if (data.favicon_url) snapshot.companyInfo.faviconUrl = data.favicon_url;
+        if (data.watermark_url) snapshot.images.logoWatermark = data.watermark_url;
+        if (data.seo_title_ar) snapshot.companyInfo.seo.titleAr = data.seo_title_ar;
+        if (data.seo_title_en) snapshot.companyInfo.seo.titleEn = data.seo_title_en;
+        if (data.seo_description_ar) {
+          snapshot.companyInfo.seo.descriptionAr = data.seo_description_ar;
         }
+        if (data.seo_description_en) {
+          snapshot.companyInfo.seo.descriptionEn = data.seo_description_en;
+        }
+        if (data.seo_keywords) snapshot.companyInfo.seo.keywords = data.seo_keywords;
+        if (data.og_image_url) snapshot.companyInfo.seo.ogImage = data.og_image_url;
+        if (siteTime > maxRowTime) maxRowTime = siteTime;
       }
-    } catch {
-      // Optional overlay
     }
 
-    // Overlay newer `media_assets` rows
-    try {
-      const { data: mediaRows } = await supabase
-        .from('media_assets')
-        .select('asset_key, url, updated_at');
-      if (Array.isArray(mediaRows) && mediaRows.length > 0) {
-        for (const row of mediaRows) {
-          const t = Date.parse(row.updated_at || '') || 0;
-          if (!data?.raw_json || t > baseTime) {
-            if (row.asset_key === 'logoUrl') {
-              snapshot.companyInfo.logoUrl = row.url;
-            } else if (row.asset_key === 'faviconUrl') {
-              snapshot.companyInfo.faviconUrl = row.url;
-            } else if (row.asset_key) {
-              snapshot.images[row.asset_key] = row.url;
-            }
-            if (t > maxRowTime) maxRowTime = t;
-          }
-        }
-      }
-    } catch {
-      // Optional overlay
-    }
-
-    // Overlay newer `contact_info` row
-    try {
-      const { data: cRow } = await supabase
-        .from('contact_info')
-        .select('*')
-        .eq('id', 'primary')
-        .maybeSingle();
-      if (cRow) {
-        const t = Date.parse(cRow.updated_at || '') || 0;
+    // Overlay newer `texts` rows
+    const textRows = textsRes.data;
+    if (Array.isArray(textRows) && textRows.length > 0) {
+      for (const row of textRows) {
+        const t = Date.parse(row.updated_at || '') || 0;
         if (!data?.raw_json || t > baseTime) {
-          snapshot.companyInfo.phoneDisplay = cRow.phone_display;
-          snapshot.companyInfo.phoneRaw = cRow.phone_raw;
-          snapshot.companyInfo.whatsappNumber = cRow.whatsapp_number;
-          snapshot.companyInfo.email = cRow.email;
-          snapshot.companyInfo.fullAddress = {
-            ar: cRow.full_address_ar,
-            en: cRow.full_address_en,
-          };
-          snapshot.companyInfo.social = {
-            instagram: cRow.instagram_url,
-            snapchat: cRow.snapchat_url,
-            tiktok: cRow.tiktok_url,
-            googleMaps: cRow.google_maps_url,
-          };
-          snapshot.companyInfo.googleMapsEmbedUrl = cRow.google_maps_embed_url;
-          if (Array.isArray(cRow.working_hours)) {
-            snapshot.companyInfo.workingHours = cRow.working_hours;
+          if (typeof row.value_ar === 'string') {
+            applyDotPath(snapshot.translations.ar, row.key_path, row.value_ar);
+          }
+          if (typeof row.value_en === 'string') {
+            applyDotPath(snapshot.translations.en, row.key_path, row.value_en);
           }
           if (t > maxRowTime) maxRowTime = t;
         }
       }
-    } catch {
-      // Optional overlay
+    }
+
+    // Overlay newer `media_assets` rows
+    const mediaRows = mediaRes.data;
+    if (Array.isArray(mediaRows) && mediaRows.length > 0) {
+      for (const row of mediaRows) {
+        const t = Date.parse(row.updated_at || '') || 0;
+        if (!data?.raw_json || t > baseTime) {
+          if (row.asset_key === 'logoUrl') {
+            snapshot.companyInfo.logoUrl = row.url;
+          } else if (row.asset_key === 'faviconUrl') {
+            snapshot.companyInfo.faviconUrl = row.url;
+          } else if (row.asset_key) {
+            snapshot.images[row.asset_key] = row.url;
+          }
+          if (t > maxRowTime) maxRowTime = t;
+        }
+      }
+    }
+
+    // Overlay newer `contact_info` row
+    const cRow = contactRes.data;
+    if (cRow) {
+      const t = Date.parse(cRow.updated_at || '') || 0;
+      if (!data?.raw_json || t > baseTime) {
+        snapshot.companyInfo.phoneDisplay = cRow.phone_display;
+        snapshot.companyInfo.phoneRaw = cRow.phone_raw;
+        snapshot.companyInfo.whatsappNumber = cRow.whatsapp_number;
+        snapshot.companyInfo.email = cRow.email;
+        snapshot.companyInfo.fullAddress = {
+          ar: cRow.full_address_ar,
+          en: cRow.full_address_en,
+        };
+        snapshot.companyInfo.social = {
+          instagram: cRow.instagram_url,
+          snapchat: cRow.snapchat_url,
+          tiktok: cRow.tiktok_url,
+          googleMaps: cRow.google_maps_url,
+        };
+        snapshot.companyInfo.googleMapsEmbedUrl = cRow.google_maps_embed_url;
+        if (Array.isArray(cRow.working_hours)) {
+          snapshot.companyInfo.workingHours = cRow.working_hours;
+        }
+        if (t > maxRowTime) maxRowTime = t;
+      }
     }
 
     if (maxRowTime > baseTime) {

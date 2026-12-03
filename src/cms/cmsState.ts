@@ -535,15 +535,17 @@ export function initCmsRealtimeEngine() {
       });
   }
 
-  // 4. Authoritative Supabase Hydration, Diagnostics & Full Multi-Table Realtime
+  // 4. Authoritative Supabase Hydration, Full Multi-Table Realtime & Background Diagnostics
   const bootSupabase = async () => {
-    const diag = await runSupabaseDiagnostics();
-    if (!diag.reachable) {
-      // Clear stale unverified localStorage overrides if Supabase DNS itself failed
-      return;
+    // CRITICAL: Fetch published snapshot FIRST in 1 parallel round-trip (~150-300ms)
+    // Never block visitor page updates behind admin diagnostics!
+    const refreshed = await refreshSnapshotFromSupabase();
+    if (!refreshed && staticHost) {
+      // Run lightweight background check so diagnostics reflect network/table status if empty/unreachable
+      runSupabaseDiagnostics().catch(() => {
+        // Ignore
+      });
     }
-
-    await refreshSnapshotFromSupabase();
 
     if (!activeChannel) {
       const supabase = getSupabaseClient();
@@ -628,7 +630,7 @@ export function initCmsRealtimeEngine() {
       activeChannel = channel;
     }
 
-    // Revalidate whenever a visitor switches back to the tab or focuses window
+    // Revalidate whenever a visitor switches back to the tab, focuses window, or restores from mobile bfcache
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         refreshSnapshotFromSupabase().catch(() => {
@@ -638,6 +640,11 @@ export function initCmsRealtimeEngine() {
     };
     window.addEventListener('visibilitychange', onFocusOrVisible);
     window.addEventListener('focus', onFocusOrVisible);
+    window.addEventListener('pageshow', () => {
+      refreshSnapshotFromSupabase().catch(() => {
+        // Ignore transient error
+      });
+    });
   };
 
   bootSupabase().catch(() => {

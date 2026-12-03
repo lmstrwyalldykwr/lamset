@@ -296,8 +296,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     setDraft(JSON.parse(JSON.stringify(liveCms.snapshot)));
   }, [liveCms.snapshot.version, liveCms.snapshot.updatedAt]);
 
-  // Verify existing session token on mount
+  // Verify existing session token on mount and refresh 12-table admin diagnostics
   useEffect(() => {
+    runSupabaseDiagnostics().catch(() => {
+      // Non-fatal
+    });
     const checkSession = async () => {
       const result = await verifyAdminSession();
       if (result.authenticated) {
