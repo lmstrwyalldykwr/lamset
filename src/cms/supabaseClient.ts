@@ -894,7 +894,7 @@ export function buildInitialRelationalMetadata(
       slug: '/',
       titleAr: 'الصفحة الرئيسية',
       titleEn: 'Home Page',
-      seoTitleAr: 'مؤسسة لمسة رؤيا للديكور | تصميم داخلي وديكورات بالمدينة المنورة',
+      seoTitleAr: 'مؤسسة لمسة رؤيا للديكور',
       seoTitleEn: 'Lamsat Roya Decoration Establishment | Luxury Interior Design in Madinah',
       seoDescriptionAr:
         'مؤسسة لمسة رؤيا للديكور في المدينة المنورة (حي الدفاع). خبرة 15 عامًا وضمان 15 سنة في التصميم الداخلي، ديكورات المنازل، تجديد وترميم المباني، وتفصيل خزائن الملابس.',

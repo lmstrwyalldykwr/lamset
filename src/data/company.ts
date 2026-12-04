@@ -80,7 +80,7 @@ export const COMPANY_INFO = {
   },
   googleMapsEmbedUrl: 'https://www.google.com/maps?q=Al+Difaa+Madinah+Saudi+Arabia&output=embed',
   seo: {
-    titleAr: 'مؤسسة لمسة رؤيا للديكور | تصميم داخلي وديكورات بالمدينة المنورة',
+    titleAr: 'مؤسسة لمسة رؤيا للديكور',
     titleEn: 'Lamsat Roya Decoration Establishment | Luxury Interior Design in Madinah',
     descriptionAr:
       'مؤسسة لمسة رؤيا للديكور في المدينة المنورة (حي الدفاع). خبرة 15 عامًا وضمان 15 سنة في التصميم الداخلي، ديكورات المنازل، تجديد وترميم المباني، وتفصيل خزائن الملابس.',

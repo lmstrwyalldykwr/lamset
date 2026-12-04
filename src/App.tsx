@@ -126,6 +126,10 @@ export default function App() {
     if (ogTitle) {
       ogTitle.setAttribute('content', seo.title);
     }
+    const twitterTitle = document.querySelector('meta[name="twitter:title"]');
+    if (twitterTitle) {
+      twitterTitle.setAttribute('content', seo.title);
+    }
     const ogDesc = document.querySelector('meta[property="og:description"]');
     if (ogDesc) {
       ogDesc.setAttribute('content', seo.description);

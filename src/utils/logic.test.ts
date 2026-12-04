@@ -7,6 +7,7 @@ import {
   filterProjectsByCategory,
   filterServicesByCategory,
   getVisibleWorkingDays,
+  getRouteSeoMeta,
 } from './logic';
 import { PROJECTS_DATA } from '../data/projects';
 import { SERVICES_DATA } from '../data/services';
@@ -241,4 +242,14 @@ test('CMS reconciliation prefers authoritative DB state over unverified cache an
   const matchingAsset = propagated.mediaAssets.find((a) => a.assetKey === 'homeDecor1');
   assert.equal(matchingAsset?.url, newImg);
 });
+
+test('getRouteSeoMeta returns exact Arabic home page title without altering description', () => {
+  const homeAr = getRouteSeoMeta('/', 'ar');
+  assert.equal(homeAr.title, 'مؤسسة لمسة رؤيا للديكور');
+  assert.equal(
+    homeAr.description,
+    'مؤسسة لمسة رؤيا للديكور في المدينة المنورة (حي الدفاع). خبرة 15 عامًا وضمان 15 سنة في التصميم الداخلي، ديكورات المنازل، تجديد وترميم المباني، وتفصيل خزائن الملابس.'
+  );
+});
+
 

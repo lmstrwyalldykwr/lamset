@@ -341,7 +341,22 @@ export function applySnapshotToLiveModules(
     const seo = snapshot.companyInfo.seo;
     if (seo) {
       if (window.location.pathname === '/') {
-        document.title = lang === 'ar' ? seo.titleAr : seo.titleEn;
+        const legacyHomeTitleAr =
+          'مؤسسة لمسة رؤيا للديكور | تصميم داخلي وديكورات بالمدينة المنورة';
+        const resolvedTitleAr =
+          !seo.titleAr || seo.titleAr === legacyHomeTitleAr
+            ? 'مؤسسة لمسة رؤيا للديكور'
+            : seo.titleAr;
+        const resolvedTitle = lang === 'ar' ? resolvedTitleAr : seo.titleEn;
+        document.title = resolvedTitle;
+        const ogTitle = document.querySelector('meta[property="og:title"]');
+        if (ogTitle) {
+          ogTitle.setAttribute('content', resolvedTitle);
+        }
+        const twitterTitle = document.querySelector('meta[name="twitter:title"]');
+        if (twitterTitle) {
+          twitterTitle.setAttribute('content', resolvedTitle);
+        }
       }
       const metaDesc = document.querySelector('meta[name="description"]');
       if (metaDesc && window.location.pathname === '/') {
